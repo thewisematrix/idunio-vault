@@ -4,11 +4,17 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
-apt-get install -y ca-certificates curl gnupg python3
+apt-get install -y ca-certificates curl gnupg openssl python3
 
 install -m 0755 -d /etc/apt/keyrings
 curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod a+r /etc/apt/keyrings/docker.asc
+
+docker_key_fingerprint="$(gpg --show-keys --with-colons /etc/apt/keyrings/docker.asc | awk -F: '$1 == "fpr" { print tolower($10); exit }')"
+if [ "$docker_key_fingerprint" != "9dc858229fc7dd38854ae2d88d81803c0ebfcd88" ]; then
+  echo "idunio-vault: the Docker repository key has an unexpected fingerprint" >&2
+  exit 1
+fi
 
 mkdir -p /etc/apt/sources.list.d
 echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list
@@ -16,24 +22,29 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.
 apt-get update
 apt-get install -y docker-ce docker-ce-cli containerd.io
 
-systemctl enable --now docker
-
 cat > /usr/local/bin/idunio-vault-fetch-secrets <<'IDUNIO_VAULT_FETCH_SECRETS'
 ${fetch_secrets_script}IDUNIO_VAULT_FETCH_SECRETS
 
 cat > /usr/local/bin/idunio-vault-mount-data-disk <<'IDUNIO_VAULT_MOUNT_DATA_DISK'
 ${mount_data_disk_script}IDUNIO_VAULT_MOUNT_DATA_DISK
 
+cat > /usr/local/bin/idunio-vault-generate-tls <<'IDUNIO_VAULT_GENERATE_TLS'
+${generate_tls_script}IDUNIO_VAULT_GENERATE_TLS
+
 cat > /etc/systemd/system/idunio-vault.service <<'IDUNIO_VAULT_SERVICE'
 ${systemd_unit}IDUNIO_VAULT_SERVICE
 
-chmod 0700 /usr/local/bin/idunio-vault-fetch-secrets /usr/local/bin/idunio-vault-mount-data-disk
+chmod 0700 /usr/local/bin/idunio-vault-fetch-secrets /usr/local/bin/idunio-vault-mount-data-disk /usr/local/bin/idunio-vault-generate-tls
 
-%{ if data_disk_device != null }
-/usr/local/bin/idunio-vault-mount-data-disk "${data_disk_device}" /var/lib/idunio-vault
-%{ else }
-mkdir -p /var/lib/idunio-vault
-%{ endif }
-chown 65532:65532 /var/lib/idunio-vault
+mkdir -p /etc/idunio-vault
+if ! findmnt -rn /etc/idunio-vault >/dev/null; then
+  mount -t tmpfs -o size=16m,mode=0755 tmpfs /etc/idunio-vault
+fi
+if ! grep -q ' /etc/idunio-vault ' /etc/fstab; then
+  printf '%s\n' 'tmpfs /etc/idunio-vault tmpfs defaults,size=16m,mode=0755 0 0' >> /etc/fstab
+fi
 
-systemctl enable --now idunio-vault
+systemctl enable --now docker
+systemctl enable idunio-vault.service
+systemctl restart idunio-vault.service
+

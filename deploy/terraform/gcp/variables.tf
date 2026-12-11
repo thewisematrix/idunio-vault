@@ -21,10 +21,30 @@ variable "name" {
   default     = "idunio-vault"
 }
 
-variable "image_tag" {
-  description = "Tag of ghcr.io/thewisematrix/idunio-vault the instance runs."
+variable "image" {
+  description = "Image the instance runs, pinned by digest: ghcr.io/thewisematrix/idunio-vault@sha256:<digest>."
   type        = string
-  default     = "latest"
+
+  validation {
+    condition     = can(regex("^ghcr\\.io/thewisematrix/idunio-vault@sha256:[0-9a-f]{64}$", var.image))
+    error_message = "image must be ghcr.io/thewisematrix/idunio-vault@sha256: followed by the 64 hexadecimal characters of the digest."
+  }
+}
+
+variable "machine_image_name" {
+  description = "Name of one specific Debian 12 image in machine_image_project. A family would resolve to the newest image and replace the instance on the next apply."
+  type        = string
+
+  validation {
+    condition     = length(trimspace(var.machine_image_name)) > 0
+    error_message = "machine_image_name must be the name of one specific image."
+  }
+}
+
+variable "machine_image_project" {
+  description = "Project that publishes machine_image_name."
+  type        = string
+  default     = "debian-cloud"
 }
 
 variable "machine_type" {
@@ -43,16 +63,26 @@ variable "allowed_cidrs" {
   description = "CIDR blocks allowed to reach the vault port. Nothing else can reach the instance."
   type        = list(string)
   default     = ["10.0.0.0/8"]
+
+  validation {
+    condition     = length(var.allowed_cidrs) > 0
+    error_message = "allowed_cidrs must contain at least one CIDR block."
+  }
 }
 
 variable "assign_public_ip" {
-  description = "Give the instance an external IP. Use only with TLS."
+  description = "Give the instance an external IP. The vault always serves TLS."
   type        = bool
   default     = false
+
+  validation {
+    condition     = !var.assign_public_ip || !contains(var.allowed_cidrs, "0.0.0.0/0")
+    error_message = "Do not combine assign_public_ip with 0.0.0.0/0 in allowed_cidrs."
+  }
 }
 
 variable "allow_iap_ssh" {
-  description = "Allow SSH from Identity-Aware Proxy on port 22 and turn on OS Login. The caller needs roles/compute.osAdminLogin or roles/compute.osLogin."
+  description = "Allow SSH from Identity-Aware Proxy on port 22 and turn on OS Login. Whoever logs in becomes root on the instance and reads the secrets the vault runs with. The caller needs roles/compute.osAdminLogin or roles/compute.osLogin."
   type        = bool
   default     = false
 }
@@ -77,8 +107,14 @@ variable "access_tokens_secret_name" {
   }
 }
 
+variable "access_token_scopes" {
+  description = "Value of VAULT_ACCESS_TOKEN_SCOPES: id=tenant1|tenant2;id2=*. Empty leaves every token allowed to use every tenant."
+  type        = string
+  default     = ""
+}
+
 variable "tls_certificate_secret_name" {
-  description = "Name of a Secret Manager secret whose latest version is the PEM certificate chain. When set together with tls_private_key_secret_name, the vault serves HTTPS."
+  description = "Name of a Secret Manager secret whose latest version is the PEM certificate chain. When null, the instance generates a private certificate authority and a server certificate signed by it at every boot."
   type        = string
   default     = null
 }
@@ -94,9 +130,21 @@ variable "tls_private_key_secret_name" {
   }
 }
 
+variable "tls_subject_alternative_names" {
+  description = "Extra subject alternative names of the generated server certificate, each already typed, for example DNS:vault.internal or IP:10.0.0.10. The internal IP of the instance is always included."
+  type        = list(string)
+  default     = ["DNS:idunio-vault"]
+}
+
 variable "backup_bucket_name" {
   description = "Name of the GCS bucket the module creates for the vault backups. Must be globally unique."
   type        = string
+}
+
+variable "backup_prefix" {
+  description = "Prefix inside the bucket. The service account can only access objects under it."
+  type        = string
+  default     = ""
 }
 
 variable "bucket_location" {
@@ -105,16 +153,32 @@ variable "bucket_location" {
   default     = "US"
 }
 
-variable "backup_prefix" {
-  description = "Prefix inside the bucket. The instance can only access objects under it."
-  type        = string
-  default     = ""
-}
-
 variable "backup_kms_key" {
   description = "Fully qualified name of a Cloud KMS key encrypting the bucket. Leave null for Google-managed encryption."
   type        = string
   default     = null
+}
+
+variable "noncurrent_version_expiration_days" {
+  description = "Days a non-current object version (archived generation) is kept before the bucket deletes it. Old versions keep data keys wrapped by a retired master key. Soft delete keeps a deleted generation recoverable for soft_delete_retention_days."
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.noncurrent_version_expiration_days >= 1
+    error_message = "noncurrent_version_expiration_days must be at least 1."
+  }
+}
+
+variable "soft_delete_retention_days" {
+  description = "Days a deleted object or generation stays recoverable in the bucket. Protects the backup against deletion by the instance identity. 1 to 365."
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.soft_delete_retention_days >= 1 && var.soft_delete_retention_days <= 365
+    error_message = "soft_delete_retention_days must be between 1 and 365."
+  }
 }
 
 variable "data_disk_size_gb" {
@@ -127,4 +191,43 @@ variable "boot_disk_size_gb" {
   description = "Size of the boot disk."
   type        = number
   default     = 20
+}
+
+variable "rate_limit_per_second" {
+  description = "Value of VAULT_RATE_LIMIT_PER_SECOND."
+  type        = number
+  default     = 50
+
+  validation {
+    condition     = var.rate_limit_per_second >= 1
+    error_message = "rate_limit_per_second must be at least 1."
+  }
+}
+
+variable "access_log_retention_days" {
+  description = "Value of VAULT_ACCESS_LOG_RETENTION_DAYS."
+  type        = number
+  default     = 400
+
+  validation {
+    condition     = var.access_log_retention_days >= 1
+    error_message = "access_log_retention_days must be at least 1."
+  }
+}
+
+variable "backup_request_timeout" {
+  description = "Value of VAULT_BACKUP_REQUEST_TIMEOUT, a Go duration."
+  type        = string
+  default     = "10s"
+
+  validation {
+    condition     = can(regex("^[0-9]+(ns|us|ms|s|m|h)$", var.backup_request_timeout))
+    error_message = "backup_request_timeout must be a duration such as 10s or 1m."
+  }
+}
+
+variable "container_memory_limit" {
+  description = "Memory limit of the container, in the format docker run accepts, for example 1g."
+  type        = string
+  default     = "1g"
 }

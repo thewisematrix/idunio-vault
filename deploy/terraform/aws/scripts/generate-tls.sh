@@ -25,7 +25,7 @@ if [ ! -f "$tls_dir/tls.crt" ] || [ ! -f "$tls_dir/tls.key" ]; then
   for address in $(hostname -I); do
     subject_alternative_names="$subject_alternative_names,IP:$address"
   done
-  for extra_name in ${VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES:-}; do
+  for extra_name in $VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES; do
     subject_alternative_names="$subject_alternative_names,$extra_name"
   done
 

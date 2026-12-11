@@ -26,7 +26,7 @@ Environment="VAULT_ACCESS_LOG_RETENTION_DAYS=${access_log_retention_days}"
 Environment="VAULT_BACKUP_REQUEST_TIMEOUT=${backup_request_timeout}"
 ExecStartPre=/usr/local/bin/idunio-vault-fetch-secrets
 %{ if data_disk_attached }
-ExecStartPre=/usr/local/bin/idunio-vault-mount-data-disk auto /var/lib/idunio-vault
+ExecStartPre=/usr/local/bin/idunio-vault-mount-data-disk auto /var/lib/idunio-vault 300
 %{ else }
 ExecStartPre=/usr/bin/mkdir -p /var/lib/idunio-vault
 ExecStartPre=/usr/bin/chown 65532:65532 /var/lib/idunio-vault

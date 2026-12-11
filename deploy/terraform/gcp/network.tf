@@ -1,22 +1,28 @@
 locals {
-  image = "ghcr.io/thewisematrix/idunio-vault:${var.image_tag}"
+  public_path = var.assign_public_ip
+
+  data_disk_attached = var.data_disk_size_gb > 0
+  provided_tls       = var.tls_certificate_secret_name != null
+  generated_tls      = !local.provided_tls
 
   backup_prefix = var.backup_prefix == "" ? "" : "${trimsuffix(var.backup_prefix, "/")}/"
   backup_url    = "gs://${google_storage_bucket.backup.name}/${trimsuffix(var.backup_prefix, "/")}"
 
-  tls_enabled = var.tls_certificate_secret_name != null
-
   secret_ids = {
-    access_tokens     = "projects/${var.project_id}/secrets/${var.access_tokens_secret_name}"
-    master_keys       = "projects/${var.project_id}/secrets/${var.master_keys_secret_name}"
-    tls_certificate   = var.tls_certificate_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_certificate_secret_name}"
-    tls_private_key   = var.tls_private_key_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_private_key_secret_name}"
+    access_tokens   = "projects/${var.project_id}/secrets/${var.access_tokens_secret_name}"
+    master_keys     = "projects/${var.project_id}/secrets/${var.master_keys_secret_name}"
+    tls_certificate = var.tls_certificate_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_certificate_secret_name}"
+    tls_private_key = var.tls_private_key_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_private_key_secret_name}"
   }
 }
 
-data "google_compute_image" "debian" {
-  family  = "debian-12"
-  project = "debian-cloud"
+data "google_compute_image" "machine" {
+  name    = var.machine_image_name
+  project = var.machine_image_project
+}
+
+data "google_project" "current" {
+  project_id = var.project_id
 }
 
 resource "google_compute_network" "vault" {
@@ -47,7 +53,7 @@ resource "google_compute_router_nat" "vault" {
   source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORKS_ALL_IP_RANGES"
 }
 
-resource "google_compute_firewall" "vault_http" {
+resource "google_compute_firewall" "vault_https" {
   name          = "${var.name}-allow-8080"
   network       = google_compute_network.vault.id
   direction     = "INGRESS"
@@ -68,6 +74,7 @@ resource "google_compute_firewall" "vault_iap_ssh" {
   direction     = "INGRESS"
   source_ranges = ["35.235.240.0/20"]
   target_tags   = [var.name]
+
   allow {
     protocol = "tcp"
     ports    = ["22"]

@@ -3,7 +3,7 @@ set -euo pipefail
 
 selection="$1"
 mount_point="$2"
-wait_seconds="${3:-300}"
+wait_seconds="$3"
 
 deadline=$((SECONDS + wait_seconds))
 
@@ -29,7 +29,7 @@ while :; do
     break
   fi
   if [ "$SECONDS" -ge "$deadline" ]; then
-    echo "idunio-vault: the data disk did not appear within ${wait_seconds}s, refusing to run on the root disk" >&2
+    echo "idunio-vault: the data disk did not appear within "$wait_seconds"s, refusing to run on the root disk" >&2
     exit 1
   fi
   sleep 5

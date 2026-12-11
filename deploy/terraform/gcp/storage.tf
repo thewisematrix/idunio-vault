@@ -9,6 +9,10 @@ resource "google_storage_bucket" "backup" {
     enabled = true
   }
 
+  soft_delete_policy {
+    retention_duration_seconds = var.soft_delete_retention_days * 86400
+  }
+
   dynamic "encryption" {
     for_each = var.backup_kms_key == null ? [] : [1]
 
@@ -23,6 +27,16 @@ resource "google_storage_bucket" "backup" {
     }
     condition {
       age = 7
+    }
+  }
+
+  lifecycle_rule {
+    action {
+      type = "DeleteObject"
+    }
+    condition {
+      age       = var.noncurrent_version_expiration_days
+      with_state = ["ARCHIVED"]
     }
   }
 }
