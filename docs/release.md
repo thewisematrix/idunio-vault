@@ -16,9 +16,11 @@ Do these two steps once, before the first release.
    choose **Change visibility**, pick **Public** and confirm. Until then every
    deployment guide pulls an image that needs a GitHub login. The setting
    applies to the package, not only to the next version, so it is needed once.
-2. **Install Renovate.** Open https://github.com/apps/renovate, choose
-   **Install** or **Configure**, select **Only select repositories**, pick this
-   repository and install. [Renovate](https://docs.renovatebot.com/) reads
+2. **Give Renovate access to this repository.** The Renovate app is already
+   installed on the `thewisematrix` organization for selected repositories.
+   In the organization settings open **GitHub Apps**, choose **Renovate**,
+   **Configure**, then **Repository access**, and add `idunio-vault` to the
+   list. [Renovate](https://docs.renovatebot.com/) reads
    [`renovate.json`](../renovate.json) on the default branch and opens pull
    requests; it never merges them.
 
