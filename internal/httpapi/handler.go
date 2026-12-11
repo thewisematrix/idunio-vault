@@ -168,6 +168,9 @@ func observed(next http.Handler, logger *slog.Logger) http.Handler {
 		recorder.Header().Set("Cache-Control", "no-store")
 		recorder.Header().Set("X-Content-Type-Options", "nosniff")
 		recorder.Header().Set(HeaderRequestID, requestID)
+		if request.TLS != nil {
+			recorder.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
 		request = request.WithContext(context.WithValue(request.Context(), requestIDKey{}, requestID))
 		defer func() {
 			if recovered := recover(); recovered != nil {
