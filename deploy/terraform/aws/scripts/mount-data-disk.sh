@@ -10,7 +10,7 @@ deadline=$((SECONDS + wait_seconds))
 root_disk_device="$(findmnt -no SOURCE /)"
 root_disk="$(lsblk -no PKNAME "$root_disk_device" | head -n 1)"
 if [ -z "$root_disk" ]; then
-  root_disk="$(basename "$root_disk_device" | sed 's/[0-9]*$//')"
+  root_disk="$(basename "$root_disk_device" | sed -E 's/p?[0-9]+$//')"
 fi
 
 find_device() {

@@ -11,7 +11,7 @@ env_tmp="$(mktemp "$env_file.XXXXXX")"
 metadata_token_url="http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 secret_manager_api="https://secretmanager.googleapis.com/v1"
 
-trap 'rm -f "$env_tmp" "$secrets_dir"/.[!.]*.tmp "$tls_dir"/*.tmp 2>/dev/null || true' EXIT
+trap 'rm -f "$env_tmp" "$secrets_dir"/*.tmp "$tls_dir"/*.tmp 2>/dev/null || true' EXIT
 
 mkdir -p "$secrets_dir"
 chmod 0755 "$config_dir" "$secrets_dir"

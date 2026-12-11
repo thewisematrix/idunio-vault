@@ -8,7 +8,7 @@ secrets_dir="$config_dir/secrets"
 tls_dir="$config_dir/tls"
 env_file="$config_dir/vault.env"
 env_tmp="$(mktemp "$env_file.XXXXXX")"
-trap 'rm -f "$env_tmp" "$secrets_dir/.*.tmp" "$tls_dir/*.tmp" 2>/dev/null || true' EXIT
+trap 'rm -f "$env_tmp" "$secrets_dir"/*.tmp "$tls_dir"/*.tmp 2>/dev/null || true' EXIT
 
 mkdir -p "$secrets_dir"
 chmod 0755 "$config_dir" "$secrets_dir"
