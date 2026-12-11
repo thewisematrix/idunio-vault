@@ -1,0 +1,27 @@
+#cloud-config
+write_files:
+  - path: /usr/local/bin/idunio-vault-fetch-secrets
+    permissions: "0700"
+    owner: root:root
+    content: |
+      ${indent(6, fetch_secrets_script)}
+  - path: /usr/local/bin/idunio-vault-mount-data-disk
+    permissions: "0700"
+    owner: root:root
+    content: |
+      ${indent(6, mount_data_disk_script)}
+  - path: /etc/systemd/system/idunio-vault.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ${indent(6, systemd_unit)}
+runcmd:
+  - [dnf, install, -y, docker, aws-cli]
+  - [systemctl, enable, --now, docker]
+%{ if data_disk_device != null }
+  - [/usr/local/bin/idunio-vault-mount-data-disk, "${data_disk_device}", /var/lib/idunio-vault]
+%{ else }
+  - [mkdir, -p, /var/lib/idunio-vault]
+%{ endif }
+  - [chown, "65532:65532", /var/lib/idunio-vault]
+  - [systemctl, enable, --now, idunio-vault]

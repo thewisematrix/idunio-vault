@@ -1,0 +1,17 @@
+aws_region  = "us-east-1"
+name        = "idunio-vault"
+image_tag   = "latest"
+
+create_vpc      = false
+allowed_cidrs   = ["10.0.0.0/8"]
+assign_public_ip = false
+
+backup_bucket_name = "REPLACE_WITH_A_GLOBALLY_UNIQUE_BUCKET_NAME"
+backup_prefix      = "idunio-vault"
+
+master_keys_secret_arn   = "arn:aws:secretsmanager:us-east-1:111111111111:secret:idunio-vault/master-keys-XXXXXX"
+access_tokens_secret_arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:idunio-vault/access-tokens-XXXXXX"
+
+instance_type       = "t4g.small"
+data_disk_size_gb   = 20
+root_volume_size_gb = 20
