@@ -1,0 +1,29 @@
+name: idunio-vault
+
+services:
+  vault:
+    image: ${VAULT_IMAGE:?set VAULT_IMAGE in .env to ghcr.io/thewisematrix/idunio-vault@sha256:<digest of the release>}
+    container_name: idunio-vault
+    command: ["serve"]
+    user: "65532:65532"
+    env_file:
+      - .env
+    ports:
+      - "${VAULT_PUBLISH_ADDR:-127.0.0.1:8080}:8080"
+    volumes:
+      - vault-data:/data
+      - ./secrets:/etc/idunio-vault/secrets:ro
+      - ./tls:/etc/idunio-vault/tls:ro
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    restart: unless-stopped
+
+volumes:
+  vault-data:

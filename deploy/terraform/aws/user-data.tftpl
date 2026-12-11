@@ -1,0 +1,29 @@
+#cloud-config
+write_files:
+  - path: /usr/local/bin/idunio-vault-fetch-secrets
+    permissions: "0700"
+    owner: root:root
+    content: |
+      ${indent(6, fetch_secrets_script)}
+  - path: /usr/local/bin/idunio-vault-mount-data-disk
+    permissions: "0700"
+    owner: root:root
+    content: |
+      ${indent(6, mount_data_disk_script)}
+  - path: /usr/local/bin/idunio-vault-generate-tls
+    permissions: "0700"
+    owner: root:root
+    content: |
+      ${indent(6, generate_tls_script)}
+  - path: /etc/systemd/system/idunio-vault.service
+    permissions: "0644"
+    owner: root:root
+    content: |
+      ${indent(6, systemd_unit)}
+runcmd:
+  - [dnf, install, -y, docker, aws-cli, openssl]
+  - [mkdir, -p, /etc/idunio-vault]
+  - [bash, -ec, "mount -t tmpfs -o size=16m,mode=0755 tmpfs /etc/idunio-vault"]
+  - [bash, -ec, "grep -q ' /etc/idunio-vault ' /etc/fstab || printf '%s\\n' 'tmpfs /etc/idunio-vault tmpfs defaults,size=16m,mode=0755 0 0' >> /etc/fstab"]
+  - [systemctl, enable, --now, docker]
+  - [systemctl, enable, --now, idunio-vault]

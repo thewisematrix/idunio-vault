@@ -1,0 +1,23 @@
+project_id  = "<Google Cloud project ID>"
+gcp_region  = "<region>"
+gcp_zone    = "<zone>"
+name        = "<name prefix for the instance, bucket, service account and firewall rules>"
+
+image              = "ghcr.io/thewisematrix/idunio-vault@sha256:<64 hexadecimal characters of the release digest>"
+machine_image_name = "<name of one specific Debian 12 image>"
+
+machine_type       = "<machine type>"
+data_disk_size_gb  = <size in GB of the data disk, 0 to keep the database on the boot disk>
+boot_disk_size_gb  = <size in GB of the boot disk>
+
+network_cidr     = "<CIDR block of the created subnet>"
+allowed_cidrs   = ["<CIDR block allowed to reach the vault>"]
+assign_public_ip = <true or false>
+
+backup_bucket_name = "<globally unique bucket name>"
+backup_prefix      = "<prefix inside the bucket>"
+bucket_location    = "<bucket location: US, EU or a region>"
+
+master_keys_secret_name = "<name of the Secret Manager secret holding the master keys>"
+
+client_public_keys = "<id>=<public key>;<id>=<public key>@<tenant>|<tenant>"
