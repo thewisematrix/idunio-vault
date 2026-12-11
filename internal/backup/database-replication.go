@@ -106,3 +106,13 @@ func (r *DatabaseReplication) Close(ctx context.Context) error {
 	}
 	return nil
 }
+
+func (r *DatabaseReplication) Abandon() error {
+	r.store.SetShutdownSyncTimeout(0)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.store.Close(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return fmt.Errorf("stop database replication without a final sync: %w", err)
+	}
+	return nil
+}

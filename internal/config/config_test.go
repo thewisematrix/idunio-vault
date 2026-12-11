@@ -102,8 +102,8 @@ func TestLoadReadsSecretsFromFiles(t *testing.T) {
 	values[EnvMasterKeysFile] = "/run/secrets/master-keys"
 	values[EnvClientPublicKeysFile] = "/etc/vault/client-public-keys"
 	cfg, err := Load(environment(values), files(map[string]string{
-		"/run/secrets/master-keys":      "current:" + fakeCurrentMasterKey + "\n",
-		"/etc/vault/client-public-keys": "app=" + appPublicKeyLine + "@acme\n",
+		"/run/secrets/master-keys":      "\n  current:" + fakeCurrentMasterKey + "\r\n\n",
+		"/etc/vault/client-public-keys": " \tapp=" + appPublicKeyLine + "@acme\n\n",
 	}))
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)

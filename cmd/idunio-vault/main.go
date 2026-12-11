@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -14,16 +16,21 @@ import (
 
 	"github.com/thewisematrix/idunio-vault/internal/app"
 	"github.com/thewisematrix/idunio-vault/internal/backup"
+	"github.com/thewisematrix/idunio-vault/internal/clientauth"
 	"github.com/thewisematrix/idunio-vault/internal/config"
+	"github.com/thewisematrix/idunio-vault/internal/httpapi"
+	"github.com/thewisematrix/idunio-vault/internal/tlsserver"
 )
 
 const (
 	shutdownTimeout = 60 * time.Second
-	usage           = `idunio-vault: key service that creates data keys and keeps them wrapped by a master key.
+	usage           = `idunio-vault: key service that creates data keys, keeps them wrapped by a master key and hands them, sealed, to signed clients.
 
 Usage:
-  idunio-vault serve               Start the HTTP API (restores the database from the bucket when the file is missing).
-  idunio-vault rewrap-master-key   Rewrap every data key with the current master key (the first in VAULT_MASTER_KEYS).
+  idunio-vault serve                 Start the HTTPS API (restores the database from the bucket when the file is missing).
+  idunio-vault rewrap-master-key     Rewrap every data key with the current master key; needs the serve process stopped.
+  idunio-vault verify-access-log     Check the integrity chain of the whole access log (read-only).
+  idunio-vault generate-client-key   Print a new client key pair for tests; the private line goes to stdout only.
 
 Configuration comes from the environment; see the README for every variable.
 `
@@ -32,12 +39,12 @@ Configuration comes from the environment; see the README for every variable.
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
-	os.Exit(run(os.Args[1:], os.Stderr, logger))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, logger))
 }
 
-func run(arguments []string, usageOutput io.Writer, logger *slog.Logger) int {
+func run(arguments []string, output, errorOutput io.Writer, logger *slog.Logger) int {
 	if len(arguments) != 1 {
-		fmt.Fprint(usageOutput, usage)
+		fmt.Fprint(errorOutput, usage)
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -49,11 +56,15 @@ func run(arguments []string, usageOutput io.Writer, logger *slog.Logger) int {
 		err = serve(ctx, logger)
 	case "rewrap-master-key":
 		err = rewrapMasterKey(ctx, logger)
+	case "verify-access-log":
+		err = verifyAccessLog(ctx, output)
+	case "generate-client-key":
+		err = generateClientKey(output, errorOutput)
 	case "help", "-h", "--help":
-		fmt.Fprint(usageOutput, usage)
+		fmt.Fprint(output, usage)
 		return 0
 	default:
-		fmt.Fprint(usageOutput, usage)
+		fmt.Fprint(errorOutput, usage)
 		return 2
 	}
 	if err != nil {
@@ -63,30 +74,59 @@ func run(arguments []string, usageOutput io.Writer, logger *slog.Logger) int {
 	return 0
 }
 
-func loadDependencies(ctx context.Context) (config.Config, app.Dependencies, error) {
-	cfg, err := config.Load(os.Getenv)
+func loadConfig(logger *slog.Logger) (config.Config, error) {
+	cfg, err := config.Load(os.Getenv, os.ReadFile)
+	_ = os.Unsetenv(config.EnvMasterKeys)
 	if err != nil {
-		return config.Config{}, app.Dependencies{}, err
+		return config.Config{}, err
 	}
+	for _, warning := range config.SecretFileWarnings(cfg) {
+		logger.Warn(warning)
+	}
+	return cfg, nil
+}
+
+func loadDependencies(ctx context.Context, cfg config.Config) (app.Dependencies, error) {
 	targets, err := backup.NewTargets(ctx, cfg)
 	if err != nil {
-		return config.Config{}, app.Dependencies{}, err
+		return app.Dependencies{}, err
 	}
-	return cfg, app.DependenciesFromTargets(targets), nil
+	return app.DependenciesFromTargets(targets), nil
 }
 
 func serve(ctx context.Context, logger *slog.Logger) error {
-	cfg, dependencies, err := loadDependencies(ctx)
+	cfg, err := loadConfig(logger)
 	if err != nil {
 		return err
 	}
-	instance, err := app.Start(ctx, cfg, dependencies, logger)
-	if err != nil {
-		return err
+	if cfg.AllowPlaintextHTTP && !cfg.TLSEnabled() {
+		logger.Warn("serving plain HTTP because VAULT_ALLOW_PLAINTEXT_HTTP=true; a proxy or service mesh in front of the vault must terminate TLS")
 	}
+	if cfg.AllowPlaintextHTTP && cfg.BackupEndpoint != "" {
+		logger.Warn("VAULT_ALLOW_PLAINTEXT_HTTP=true also allows an http:// backup endpoint")
+	}
+
+	var tlsConfig *tls.Config
+	if cfg.TLSEnabled() {
+		reloader, err := tlsserver.NewCertificateReloader(cfg.TLSCertFile, cfg.TLSKeyFile, logger)
+		if err != nil {
+			return err
+		}
+		if tlsConfig, err = tlsserver.ServerConfig(reloader, cfg.TLSClientCAFile); err != nil {
+			return err
+		}
+	}
+
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr, err)
+	}
+	if tlsConfig != nil {
+		listener = tls.NewListener(listener, tlsConfig)
+	}
+	gate := httpapi.NewStartupGate()
 	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           instance.Handler,
+		Handler:           gate,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -96,22 +136,49 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	}
 	serverErrors := make(chan error, 1)
 	go func() {
-		logger.Info("idunio-vault listening", "listen_addr", cfg.ListenAddr, "tls_enabled", cfg.TLSEnabled(), "backup_scheme", cfg.Backup.Scheme, "backup_bucket", cfg.Backup.Bucket, "current_master_key_id", cfg.MasterKeys[0].ID)
-		if cfg.TLSEnabled() {
-			serverErrors <- server.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
-			return
-		}
-		serverErrors <- server.ListenAndServe()
+		logger.Info("idunio-vault listening while it starts", "listen_addr", cfg.ListenAddr, "tls_enabled", cfg.TLSEnabled(), "client_certificates_required", cfg.TLSClientCAFile != "", "backup_scheme", cfg.Backup.Scheme, "backup_bucket", cfg.Backup.Bucket, "current_master_key_id", cfg.MasterKeys[0].ID)
+		serverErrors <- server.Serve(listener)
 	}()
 
-	var serveErr error
-	select {
-	case err := <-serverErrors:
-		if !errors.Is(err, http.ErrServerClosed) {
-			serveErr = fmt.Errorf("http server: %w", err)
+	fatal := make(chan error, 1)
+	var instance *app.Instance
+	startErr := func() error {
+		dependencies, err := loadDependencies(ctx, cfg)
+		if err != nil {
+			return err
 		}
-	case <-ctx.Done():
-		logger.Info("shutdown signal received")
+		instance, err = app.Start(ctx, app.Options{
+			Config:       cfg,
+			Dependencies: dependencies,
+			Logger:       logger,
+			ReportPhase:  gate.SetPhase,
+			WaitForLease: true,
+		})
+		return err
+	}()
+	if startErr == nil {
+		instance.RunBackgroundJobs(func(err error) {
+			select {
+			case fatal <- err:
+			default:
+			}
+		})
+		gate.Open(instance.Handler)
+		logger.Info("idunio-vault ready")
+	}
+
+	serveErr := startErr
+	if serveErr == nil {
+		select {
+		case err := <-serverErrors:
+			if !errors.Is(err, http.ErrServerClosed) {
+				serveErr = fmt.Errorf("http server: %w", err)
+			}
+		case err := <-fatal:
+			serveErr = err
+		case <-ctx.Done():
+			logger.Info("shutdown signal received")
+		}
 	}
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -119,23 +186,58 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	if err := server.Shutdown(shutdownContext); err != nil {
 		serveErr = errors.Join(serveErr, fmt.Errorf("shut down http server: %w", err))
 	}
-	if err := instance.Close(shutdownContext); err != nil {
-		serveErr = errors.Join(serveErr, err)
+	if instance != nil {
+		if err := instance.Close(shutdownContext); err != nil {
+			serveErr = errors.Join(serveErr, err)
+		}
 	}
 	logger.Info("idunio-vault stopped")
 	return serveErr
 }
 
 func rewrapMasterKey(ctx context.Context, logger *slog.Logger) error {
-	cfg, dependencies, err := loadDependencies(ctx)
+	cfg, err := loadConfig(logger)
 	if err != nil {
 		return err
 	}
-	result, err := app.RewrapMasterKey(ctx, cfg, dependencies, logger)
+	dependencies, err := loadDependencies(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	result, err := app.RewrapMasterKey(ctx, app.Options{Config: cfg, Dependencies: dependencies, Logger: logger})
 	logger.Info("rewrap-master-key finished",
 		"current_master_key_id", result.CurrentMasterKeyID,
 		"rewrapped_count", result.RewrappedCount,
 		"already_current_count", result.AlreadyCurrentCount,
 		"succeeded", err == nil)
 	return err
+}
+
+func verifyAccessLog(ctx context.Context, output io.Writer) error {
+	cfg, err := config.Load(os.Getenv, os.ReadFile)
+	_ = os.Unsetenv(config.EnvMasterKeys)
+	if err != nil {
+		return err
+	}
+	verification, err := app.VerifyAccessLog(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(output, "checked_entry_count=%d unsigned_entry_count=%d unverifiable_entry_count=%d unverifiable_master_key_ids=%v mismatched_entry_ids=%v\n",
+		verification.CheckedEntryCount, verification.UnsignedEntryCount, verification.UnverifiableEntryCount, verification.UnverifiableMasterKeyIDs, verification.MismatchedEntryIDs)
+	if !verification.Intact() {
+		return fmt.Errorf("%d access log entries fail their integrity check", len(verification.MismatchedEntryIDs))
+	}
+	return nil
+}
+
+func generateClientKey(output, errorOutput io.Writer) error {
+	privateLine, publicLine, err := clientauth.GenerateClientKeys()
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(errorOutput, "WARNING: the private line below is a secret. Store it only where the client runs; the vault needs only the public line.")
+	fmt.Fprintln(errorOutput, "Add the public line to VAULT_CLIENT_PUBLIC_KEYS as <client key id>=<public line>@<tenants>")
+	fmt.Fprintf(output, "private=%s\npublic=%s\n", privateLine, publicLine)
+	return nil
 }
