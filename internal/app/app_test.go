@@ -14,6 +14,7 @@ import (
 
 	"github.com/thewisematrix/idunio-vault/internal/app"
 	"github.com/thewisematrix/idunio-vault/internal/backup"
+	"github.com/thewisematrix/idunio-vault/internal/clientauth"
 	"github.com/thewisematrix/idunio-vault/internal/keywrap"
 	"github.com/thewisematrix/idunio-vault/internal/store"
 	"github.com/thewisematrix/idunio-vault/internal/vault"
@@ -353,6 +354,73 @@ func TestClientKeyScopesLimitTenantsAndWrites(t *testing.T) {
 	outcomes := tv.accessLogOutcomes()
 	if !outcomes[vault.ActionGetActiveKey("index")+":"+vault.OutcomeTenantNotAllowed] || !outcomes[vault.ActionCreateKey("index")+":"+vault.OutcomeReadOnlyClient] {
 		t.Fatalf("access log misses refused requests: %+v", outcomes)
+	}
+}
+
+func TestProvisionScopeProvisionsAndReadsButNeverRotates(t *testing.T) {
+	tv := newTestVault(t)
+	tv.addClient("idunio", "*:provision")
+	tv.start()
+	provisionPath := "/v1/tenants/acme/provision-keys"
+
+	first := tv.call("idunio", http.MethodPost, provisionPath, nil)
+	tv.expectStatus(first, http.StatusCreated)
+	created := tv.decodeProvisioned(first)
+	if len(created) != len(vault.ProvisionedPurposes) {
+		t.Fatalf("provisioning created %d keys, want %d", len(created), len(vault.ProvisionedPurposes))
+	}
+	for index, key := range created {
+		if !key.WasCreated || key.Generation != 1 || key.Purpose != vault.ProvisionedPurposes[index] {
+			t.Fatalf("provisioning with :provision returned %+v", key)
+		}
+	}
+
+	repeated := tv.call("idunio", http.MethodPost, provisionPath, nil)
+	tv.expectStatus(repeated, http.StatusOK)
+	again := tv.decodeProvisioned(repeated)
+	if len(again) != len(created) {
+		t.Fatalf("repeated provisioning returned %d keys, want %d", len(again), len(created))
+	}
+	for index, key := range again {
+		if key.WasCreated || key.KeyID != created[index].KeyID || key.Generation != 1 || !key.IsActive {
+			t.Fatalf("repeated provisioning changed a key: %+v, was %+v", key, created[index])
+		}
+	}
+
+	tv.expectError(tv.call("idunio", http.MethodPost, "/v1/tenants/acme/keys/encryption/create-next-generation", nil), http.StatusForbidden, "client_key_is_provision_only")
+	tv.expectError(tv.call("idunio", http.MethodPost, "/v1/tenants/acme/keys/quarantine/create-next-generation", nil), http.StatusForbidden, "client_key_is_provision_only")
+	tv.expectError(tv.call("idunio", http.MethodGet, "/v1/status", nil), http.StatusForbidden, "client_key_is_provision_only")
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/tenants/globex/provision-keys", nil), http.StatusForbidden, "client_key_is_read_only")
+
+	active := tv.getActive("idunio", "acme", "encryption")
+	if active.KeyID != created[1].KeyID || active.Generation != 1 {
+		t.Fatalf("the active encryption key changed: %+v", active)
+	}
+	listed := tv.call("idunio", http.MethodGet, "/v1/tenants/acme/keys", nil)
+	tv.expectStatus(listed, http.StatusOK)
+	var decodedList struct {
+		Keys []apiKeyMetadata `json:"keys"`
+	}
+	if err := json.Unmarshal(listed.body, &decodedList); err != nil || len(decodedList.Keys) != len(created) {
+		t.Fatalf("the tenant has %d keys after the refused rotation, want %d: %v", len(decodedList.Keys), len(created), err)
+	}
+	tv.createNextGeneration("acme", "index")
+
+	scopes := map[string]string{}
+	for _, record := range tv.accessLog() {
+		scopes[record.Entry.ClientKeyID+":"+record.Entry.Action+":"+record.Entry.Outcome] = record.Entry.ClientScope
+	}
+	for _, expected := range []struct{ entry, scope string }{
+		{"idunio:" + vault.ActionProvisionTenantKeys + ":" + vault.OutcomeCreated, clientauth.AccessLevelNameProvision},
+		{"idunio:" + vault.ActionProvisionTenantKeys + ":" + vault.OutcomeAlreadyProvisioned, clientauth.AccessLevelNameProvision},
+		{"idunio:" + vault.ActionCreateKey("encryption") + ":" + vault.OutcomeProvisionOnlyClient, clientauth.AccessLevelNameProvision},
+		{"idunio:" + vault.ActionGetActiveKey("encryption") + ":" + vault.OutcomeReturned, clientauth.AccessLevelNameProvision},
+		{"app:" + vault.ActionProvisionTenantKeys + ":" + vault.OutcomeReadOnlyClient, clientauth.AccessLevelNameRead},
+		{"admin:" + vault.ActionCreateKey("index") + ":" + vault.OutcomeCreated, clientauth.AccessLevelNameWrite},
+	} {
+		if scope, found := scopes[expected.entry]; !found || scope != expected.scope {
+			t.Fatalf("access log entry %q has scope %q (found %v), want %q", expected.entry, scope, found, expected.scope)
+		}
 	}
 }
 
@@ -888,7 +956,7 @@ func TestRewrapMasterKeyKeepsEveryPurposeAndRetiresPreviousMasterKey(t *testing.
 	}
 	rewrapEntries := 0
 	for _, record := range tv.accessLog() {
-		if record.Entry.Action == vault.ActionRewrapTenantKey && record.Entry.ClientKeyID == vault.RewrapCommandClientKeyID {
+		if record.Entry.Action == vault.ActionRewrapTenantKey && record.Entry.ClientKeyID == vault.RewrapCommandClientKeyID && record.Entry.ClientScope == vault.RewrapCommandScope {
 			rewrapEntries++
 		}
 	}

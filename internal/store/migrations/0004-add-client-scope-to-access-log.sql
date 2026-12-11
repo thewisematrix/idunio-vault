@@ -1,0 +1,1 @@
+ALTER TABLE access_log ADD COLUMN client_scope TEXT NOT NULL DEFAULT '';

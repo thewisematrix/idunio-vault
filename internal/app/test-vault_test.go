@@ -518,6 +518,15 @@ func (tv *testVault) provision(tenant string) map[string]apiKeyMetadata {
 	if response.status != http.StatusCreated && response.status != http.StatusOK {
 		tv.t.Fatalf("provision %s: %d %s", tenant, response.status, response.body)
 	}
+	byPurpose := map[string]apiKeyMetadata{}
+	for _, key := range tv.decodeProvisioned(response) {
+		byPurpose[key.Purpose] = key
+	}
+	return byPurpose
+}
+
+func (tv *testVault) decodeProvisioned(response apiResponse) []apiKeyMetadata {
+	tv.t.Helper()
 	var decoded struct {
 		Tenant string           `json:"tenant"`
 		Keys   []apiKeyMetadata `json:"keys"`
@@ -525,11 +534,7 @@ func (tv *testVault) provision(tenant string) map[string]apiKeyMetadata {
 	if err := json.Unmarshal(response.body, &decoded); err != nil {
 		tv.t.Fatalf("decode provision response: %v", err)
 	}
-	byPurpose := map[string]apiKeyMetadata{}
-	for _, key := range decoded.Keys {
-		byPurpose[key.Purpose] = key
-	}
-	return byPurpose
+	return decoded.Keys
 }
 
 func (tv *testVault) getActive(clientID, tenant, purpose string) apiTenantKey {

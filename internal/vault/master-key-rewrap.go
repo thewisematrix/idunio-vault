@@ -50,8 +50,9 @@ func (s *Service) rewrapTenantKey(ctx context.Context, record store.TenantKeyRec
 	if err := s.backup.Put(ctx, rewrapped, true); err != nil {
 		return fmt.Errorf("rewrap tenant key %q: %w: %w", record.KeyID, ErrBackupWriteFailed, err)
 	}
-	caller := Caller{ClientKeyID: RewrapCommandClientKeyID}
-	if err := s.store.ReplaceWrappedKey(ctx, record, rewrapped, s.accessLogEntry(caller, ActionRewrapTenantKey, OutcomeRewrapped, record.Tenant, record.KeyID)); err != nil {
+	entry := s.accessLogEntry(Caller{ClientKeyID: RewrapCommandClientKeyID}, ActionRewrapTenantKey, OutcomeRewrapped, record.Tenant, record.KeyID)
+	entry.ClientScope = RewrapCommandScope
+	if err := s.store.ReplaceWrappedKey(ctx, record, rewrapped, entry); err != nil {
 		return fmt.Errorf("rewrap tenant key %q: %w", record.KeyID, err)
 	}
 	s.logger.Info("tenant key rewrapped", "key_id", record.KeyID, "tenant", record.Tenant, "purpose", record.Purpose, "previous_master_key_id", record.MasterKeyID, "master_key_id", rewrapped.MasterKeyID)

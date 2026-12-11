@@ -67,6 +67,7 @@ func (r TenantKeyRecord) WrapContext() keywrap.WrapContext {
 type AccessLogEntry struct {
 	OccurredAt  time.Time
 	ClientKeyID string
+	ClientScope string
 	Action      string
 	Tenant      string
 	KeyID       string
@@ -375,14 +376,14 @@ func (s *Store) insertAccessLogEntries(ctx context.Context, tx *sql.Tx, entries 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("read the last access log entry: %w", err)
 	}
-	statement, err := tx.PrepareContext(ctx, `INSERT INTO access_log (occurred_at, client_key_id, action, tenant, key_id, outcome, remote_addr, request_id, mac_master_key_id, entry_mac) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	statement, err := tx.PrepareContext(ctx, `INSERT INTO access_log (occurred_at, client_key_id, client_scope, action, tenant, key_id, outcome, remote_addr, request_id, mac_master_key_id, entry_mac) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		return fmt.Errorf("prepare access log insert: %w", err)
 	}
 	defer statement.Close()
 	for _, entry := range entries {
 		mac := accessLogEntryMAC(macKey, previousMAC, entry)
-		if _, err := statement.ExecContext(ctx, FormatTimestamp(entry.OccurredAt), entry.ClientKeyID, entry.Action, entry.Tenant, entry.KeyID, entry.Outcome, entry.RemoteAddr, entry.RequestID, masterKeyID, mac); err != nil {
+		if _, err := statement.ExecContext(ctx, FormatTimestamp(entry.OccurredAt), entry.ClientKeyID, entry.ClientScope, entry.Action, entry.Tenant, entry.KeyID, entry.Outcome, entry.RemoteAddr, entry.RequestID, masterKeyID, mac); err != nil {
 			return fmt.Errorf("insert access log entry: %w", err)
 		}
 		previousMAC = mac
@@ -403,7 +404,7 @@ func (s *Store) DeleteAccessLogBefore(ctx context.Context, cutoff time.Time, bat
 	return deleted, err
 }
 
-const accessLogColumns = `entry_id, occurred_at, client_key_id, action, tenant, key_id, outcome, remote_addr, request_id, mac_master_key_id, entry_mac`
+const accessLogColumns = `entry_id, occurred_at, client_key_id, client_scope, action, tenant, key_id, outcome, remote_addr, request_id, mac_master_key_id, entry_mac`
 
 func (s *Store) AccessLog(ctx context.Context) ([]AccessLogRecord, error) {
 	return s.readAccessLog(ctx, `SELECT `+accessLogColumns+` FROM access_log ORDER BY entry_id`)
@@ -420,7 +421,7 @@ func (s *Store) readAccessLog(ctx context.Context, query string, arguments ...an
 		var record AccessLogRecord
 		var occurredAt string
 		entry := &record.Entry
-		if err := rows.Scan(&record.EntryID, &occurredAt, &entry.ClientKeyID, &entry.Action, &entry.Tenant, &entry.KeyID, &entry.Outcome, &entry.RemoteAddr, &entry.RequestID, &record.MACMasterKeyID, &record.EntryMAC); err != nil {
+		if err := rows.Scan(&record.EntryID, &occurredAt, &entry.ClientKeyID, &entry.ClientScope, &entry.Action, &entry.Tenant, &entry.KeyID, &entry.Outcome, &entry.RemoteAddr, &entry.RequestID, &record.MACMasterKeyID, &record.EntryMAC); err != nil {
 			return nil, fmt.Errorf("read access log: %w", err)
 		}
 		if entry.OccurredAt, err = ParseTimestamp(occurredAt); err != nil {

@@ -30,6 +30,9 @@ const (
 	healthStatusOK          = "ok"
 	readinessStatusReady    = "ready"
 	readinessStatusNotReady = "not_ready"
+
+	codeReadOnlyClient      = "client_key_is_read_only"
+	codeProvisionOnlyClient = "client_key_is_provision_only"
 )
 
 type Readiness func(ctx context.Context) (ready bool, report any)
@@ -292,8 +295,12 @@ func (h *handler) handleReadyz(writer http.ResponseWriter, request *http.Request
 }
 
 func (h *handler) handleStatus(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
-	if !authenticated.caller.Scope.CanWrite {
-		writeErrorWithRequestID(writer, request, http.StatusForbidden, "client_key_is_read_only", "the vault status needs a client key whose scope in VAULT_CLIENT_PUBLIC_KEYS ends in :write")
+	if !authenticated.caller.Scope.CanWrite() {
+		code := codeReadOnlyClient
+		if authenticated.caller.Scope.CanProvision() {
+			code = codeProvisionOnlyClient
+		}
+		writeErrorWithRequestID(writer, request, http.StatusForbidden, code, "the vault status needs a client key whose scope in VAULT_CLIENT_PUBLIC_KEYS ends in :write")
 		return
 	}
 	_, report := h.readiness(request.Context())
@@ -563,7 +570,9 @@ func classifyServiceError(err error) serviceErrorClass {
 	case errors.Is(err, vault.ErrTenantNotAllowed):
 		return serviceErrorClass{"tenant_not_allowed_for_client_key", http.StatusForbidden, true, ""}
 	case errors.Is(err, vault.ErrReadOnlyClient):
-		return serviceErrorClass{"client_key_is_read_only", http.StatusForbidden, true, ""}
+		return serviceErrorClass{codeReadOnlyClient, http.StatusForbidden, true, ""}
+	case errors.Is(err, vault.ErrProvisionOnlyClient):
+		return serviceErrorClass{codeProvisionOnlyClient, http.StatusForbidden, true, ""}
 	case errors.Is(err, vault.ErrTenantKeyNotProvisioned):
 		return serviceErrorClass{"tenant_key_not_provisioned", http.StatusNotFound, true, ""}
 	case errors.Is(err, vault.ErrTenantKeyNotFound):

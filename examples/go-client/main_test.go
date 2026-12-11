@@ -71,7 +71,7 @@ func TestExampleClientFollowsTheVaultContract(t *testing.T) {
 		t.Fatalf("reading an unprovisioned tenant got %v, want tenant_key_not_provisioned", err)
 	}
 
-	operator := vault.Caller{ClientKeyID: "onboarding", Scope: clientauth.AccessScope{AllTenants: true, CanWrite: true}}
+	operator := vault.Caller{ClientKeyID: "onboarding", Scope: clientauth.AccessScope{AllTenants: true, Level: clientauth.AccessLevelProvision}}
 	if _, err := instance.Service.ProvisionTenant(context.Background(), operator, "acme"); err != nil {
 		t.Fatalf("provision the tenant: %v", err)
 	}

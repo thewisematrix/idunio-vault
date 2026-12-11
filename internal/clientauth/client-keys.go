@@ -25,10 +25,43 @@ var (
 	ErrInvalidPrivateKeyLine = errors.New("private key line must be ed25519-seed:<32 bytes base64url>.x25519-private:<32 bytes base64url>")
 )
 
+type AccessLevel int
+
+const (
+	AccessLevelRead AccessLevel = iota
+	AccessLevelProvision
+	AccessLevelWrite
+)
+
+const (
+	AccessLevelNameRead      = "read"
+	AccessLevelNameProvision = "provision"
+	AccessLevelNameWrite     = "write"
+)
+
+func (l AccessLevel) Name() string {
+	switch l {
+	case AccessLevelProvision:
+		return AccessLevelNameProvision
+	case AccessLevelWrite:
+		return AccessLevelNameWrite
+	default:
+		return AccessLevelNameRead
+	}
+}
+
 type AccessScope struct {
 	AllTenants bool
 	Tenants    []string
-	CanWrite   bool
+	Level      AccessLevel
+}
+
+func (s AccessScope) CanWrite() bool {
+	return s.Level == AccessLevelWrite
+}
+
+func (s AccessScope) CanProvision() bool {
+	return s.Level == AccessLevelProvision || s.Level == AccessLevelWrite
 }
 
 func (s AccessScope) AllowsTenant(tenant string) bool {

@@ -256,7 +256,7 @@ func generateClientKey(output, errorOutput io.Writer) error {
 		return err
 	}
 	fmt.Fprintln(errorOutput, "WARNING: the private line below is a secret. Store it only where the client runs; the vault needs only the public line.")
-	fmt.Fprintln(errorOutput, "Add the public line to VAULT_CLIENT_PUBLIC_KEYS as <client key id>=<public line>@<tenants> (read-only) or <client key id>=<public line>@<tenants>:write (creates keys)")
+	fmt.Fprintln(errorOutput, "Add the public line to VAULT_CLIENT_PUBLIC_KEYS as <client key id>=<public line>@<tenants> (read-only), <client key id>=<public line>@<tenants>:provision (also provisions tenants) or <client key id>=<public line>@<tenants>:write (also creates new generations)")
 	fmt.Fprintf(output, "private=%s\npublic=%s\n", privateLine, publicLine)
 	return nil
 }

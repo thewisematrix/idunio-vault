@@ -270,3 +270,24 @@ func TestAccessScope(t *testing.T) {
 		t.Fatal("wildcard scope wrong")
 	}
 }
+
+func TestAccessLevels(t *testing.T) {
+	for _, testCase := range []struct {
+		level        AccessLevel
+		name         string
+		canProvision bool
+		canWrite     bool
+	}{
+		{AccessLevelRead, "read", false, false},
+		{AccessLevelProvision, "provision", true, false},
+		{AccessLevelWrite, "write", true, true},
+	} {
+		scope := AccessScope{AllTenants: true, Level: testCase.level}
+		if scope.Level.Name() != testCase.name || scope.CanProvision() != testCase.canProvision || scope.CanWrite() != testCase.canWrite {
+			t.Fatalf("level %d: name %q, provision %v, write %v", testCase.level, scope.Level.Name(), scope.CanProvision(), scope.CanWrite())
+		}
+	}
+	if (AccessScope{}).Level != AccessLevelRead {
+		t.Fatal("the zero scope must be read-only")
+	}
+}
