@@ -106,18 +106,27 @@ func Run(ctx context.Context, arguments []string, environment Environment) int {
 		}
 		return 0
 	}
+	parsed, positional, err := parseOptions(arguments, environment.Getenv)
+	if err != nil {
+		fmt.Fprintf(environment.ErrorOutput, "error: %v\n\n%s", err, usage)
+		return 2
+	}
+	if len(positional) == 0 {
+		fmt.Fprintf(environment.ErrorOutput, "error: no admin command given\n\n%s", usage)
+		return 2
+	}
 	var selected *command
 	for index := range commands {
-		if commands[index].name == arguments[0] {
+		if commands[index].name == positional[0] {
 			selected = &commands[index]
 		}
 	}
 	if selected == nil {
-		fmt.Fprintf(environment.ErrorOutput, "unknown admin command %q\n\n%s", arguments[0], usage)
+		fmt.Fprintf(environment.ErrorOutput, "unknown admin command %q\n\n%s", positional[0], usage)
 		return 2
 	}
-	parsed, positional, err := parseOptions(arguments[1:], environment.Getenv)
-	if err == nil && len(positional) != len(selected.arguments) {
+	positional = positional[1:]
+	if len(positional) != len(selected.arguments) {
 		err = fmt.Errorf("%s needs %s", selected.name, "<"+strings.Join(selected.arguments, "> <")+">")
 	}
 	if err != nil {
