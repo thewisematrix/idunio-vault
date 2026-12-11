@@ -38,6 +38,9 @@ func accessLogEntryMAC(key, previousMAC []byte, entry AccessLogEntry) []byte {
 	} {
 		writeMACField(mac, []byte(field))
 	}
+	if entry.ClientScope != "" {
+		writeMACField(mac, []byte(entry.ClientScope))
+	}
 	return mac.Sum(nil)
 }
 
@@ -53,7 +56,7 @@ func (s *Store) VerifyAccessLog(ctx context.Context, newestEntryLimit int) (Acce
 	if limit <= 0 {
 		limit = -1
 	}
-	records, err := s.readAccessLog(ctx, `SELECT entry_id, occurred_at, client_key_id, action, tenant, key_id, outcome, remote_addr, request_id, mac_master_key_id, entry_mac
+	records, err := s.readAccessLog(ctx, `SELECT `+accessLogColumns+`
 		FROM (SELECT * FROM access_log ORDER BY entry_id DESC LIMIT ?) ORDER BY entry_id`, limit)
 	if err != nil {
 		return AccessLogVerification{}, err

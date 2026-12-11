@@ -288,6 +288,33 @@ func TestAccessLogChainDetectsTampering(t *testing.T) {
 	}
 }
 
+func TestAccessLogChainCoversTheClientScope(t *testing.T) {
+	store, _ := openTestStore(t)
+	ctx := context.Background()
+	scoped := entry("ek_scoped", "acme")
+	scoped.ClientScope = "provision"
+	if err := store.AppendAccessLog(ctx, []AccessLogEntry{entry("ek_unscoped", "acme"), scoped, entry("ek_last", "acme")}); err != nil {
+		t.Fatalf("AppendAccessLog: %v", err)
+	}
+	records, _ := store.AccessLog(ctx)
+	if records[0].Entry.ClientScope != "" || records[1].Entry.ClientScope != "provision" {
+		t.Fatalf("access log scopes read back wrong: %+v", records)
+	}
+	verification, err := store.VerifyAccessLog(ctx, 0)
+	if err != nil || !verification.Intact() || verification.CheckedEntryCount != 3 {
+		t.Fatalf("intact log failed verification: %+v, %v", verification, err)
+	}
+	for _, tampered := range []string{"write", ""} {
+		if _, err := store.db.Exec(`UPDATE access_log SET client_scope = ? WHERE entry_id = ?`, tampered, records[1].EntryID); err != nil {
+			t.Fatalf("tamper: %v", err)
+		}
+		verification, _ = store.VerifyAccessLog(ctx, 0)
+		if verification.Intact() || verification.MismatchedEntryIDs[0] != records[1].EntryID {
+			t.Fatalf("changing the scope to %q was not detected: %+v", tampered, verification)
+		}
+	}
+}
+
 func TestAccessLogVerificationReportsUnknownMasterKey(t *testing.T) {
 	store, databasePath := openTestStore(t)
 	ctx := context.Background()

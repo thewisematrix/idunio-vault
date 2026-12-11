@@ -6,7 +6,7 @@ A small, self-hosted key service that works like a KMS for applications that pro
 - an **encryption key** (AES-256-GCM) that encrypts the identifier so it can be revealed later;
 - a **quarantine key pair** (X25519) whose public half lets a client seal data while it cannot reach the vault, and whose private half never leaves the vault.
 
-Every key is wrapped by a **master key** that only you hold, and the vault hands index and encryption keys only to a **client** that signs its request with its own private key. The key travels back **sealed to that client's public key**, so it is never readable on the wire, in a proxy or in a log. Applications only read: tenants are provisioned and keys rotated by an operator key with write scope.
+Every key is wrapped by a **master key** that only you hold, and the vault hands index and encryption keys only to a **client** that signs its request with its own private key. The key travels back **sealed to that client's public key**, so it is never readable on the wire, in a proxy or in a log. Applications only read: tenants are provisioned by a key with provision or write scope, and keys are rotated only by an operator key with write scope.
 
 The vault never receives or stores the identifiers themselves.
 
@@ -34,7 +34,7 @@ Licensed under the Apache License 2.0. The code is public so you can audit every
 
 - **Purposes.** Every tenant key has a purpose: `index`, `encryption` or `quarantine`. All three are 32 random bytes from `crypto/rand` (for `quarantine`, the X25519 private key). The key id says the purpose: `ik_` (index), `ek_` (encryption) or `qk_` (quarantine), followed by 26 characters from `a-z 2-7` (128 random bits).
 - **Independent generations.** Each (tenant, purpose) pair has generations 1, 2, 3...; the highest one is the active key of that purpose. Rotating the encryption key never touches the index key, and the other way round. Older generations stay readable by id, so old ciphertexts and quarantined batches keep opening.
-- **Read-only by default.** Reading the active key **never creates one**: a tenant without keys answers `404 tenant_key_not_provisioned`. Creating keys is a separate route that needs a client key whose scope ends in `:write`. An application that is compromised with its read-only key cannot create a key or change the active one.
+- **Read-only by default.** Reading the active key **never creates one**: a tenant without keys answers `404 tenant_key_not_provisioned`. Provisioning a tenant is a separate route that needs a client key whose scope ends in `:provision` or `:write`; creating a new generation needs `:write`. An application that is compromised with its read-only key cannot create a key or change the active one, and a `:provision` key can only create the first keys of a tenant, never replace an active one.
 - Each key is stored **wrapped** with AES-256-GCM under the current master key. The associated data binds the wrapped value to its key id, tenant, purpose, generation and creation time, so a wrapped key moved to another id, tenant, purpose or generation does not unwrap.
 - **Backup in real time** to S3 (or an S3-compatible store) or Google Cloud Storage:
   - each new key is written as its own object, `<prefix>/tenant-keys/<key_id>.json`, **before** it is committed to SQLite; after the commit the object is rewritten with `"committed": true`. If the first write fails, the creation fails and nothing changes. A provisioning writes the objects of its three keys first and commits the three keys in one transaction;
@@ -42,7 +42,7 @@ Licensed under the Apache License 2.0. The code is public so you can audit every
 - **Reconciliation on every start.** Before serving, the vault compares the database with every key object in the bucket: keys present only in committed objects are imported (the highest generation of each tenant and purpose becomes active), objects that were never committed are ignored and reported, keys missing from the bucket are written again, and any difference in tenant, purpose, generation, creation time or key material stops the start-up. The reconciliation is idempotent, so a crash in the middle is resumed by the next start.
 - **Automatic restore.** When `vault.db` is missing, the vault restores it from the bucket and then reconciles.
 - **One instance per backup prefix.** At start-up the vault takes a lease object, `<prefix>/instance-lease.json`, with a conditional write (S3 `If-None-Match`/`If-Match`, Google Cloud Storage generation preconditions) and renews it every 15 seconds. A second instance on the same prefix waits (`serve`) or refuses (`rewrap-master-key`). If the lease cannot be renewed for 60 seconds, the vault keeps answering reads but pauses key creation, access log anchors and the database replication until the bucket is reachable again; if another instance took the lease meanwhile, the vault stops.
-- **Access log:** every read, creation, unseal and refusal writes which client key asked, the tenant, the key id, the action (which names the purpose, for example `get_active_index_key`), the outcome, the remote address, a request id and the time. Never key material. Entries are chained with HMAC-SHA256 under a key derived from the master key (HKDF), so editing or deleting an entry in the middle is detectable with `idunio-vault verify-access-log`. Entries older than `VAULT_ACCESS_LOG_RETENTION_DAYS` are deleted in small batches in the background.
+- **Access log:** every read, creation, unseal and refusal writes which client key asked and its scope (`read`, `provision`, `write`, or `maintenance_command` for a rewrap), the tenant, the key id, the action (which names the purpose, for example `get_active_index_key`), the outcome, the remote address, a request id and the time. Never key material. Entries are chained with HMAC-SHA256 under a key derived from the master key (HKDF), so editing or deleting an entry in the middle is detectable with `idunio-vault verify-access-log`. Entries older than `VAULT_ACCESS_LOG_RETENTION_DAYS` are deleted in small batches in the background.
 - **Access log anchors.** Every `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` (5 minutes by default) and when the process stops, if the log has new entries, the vault writes `<prefix>/access-log-anchors/<UTC timestamp>.json` with the id and the HMAC of the newest entry, its time, the anchor time and an HMAC of the anchor itself. `verify-access-log` checks the database against the newest anchor, which detects the newest entries being cut off.
 
 ## Security model and limits
@@ -55,7 +55,7 @@ What protects the keys:
 - Responses carry each key sealed with HPKE (RFC 9180, base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM) to the client's X25519 public key, bound to the client key id, the request nonce, the tenant, the purpose, the key id, the generation and the creation time. Only the private key of the requesting client opens it, and only for that request.
 - Quarantine private keys never leave the vault. The unseal route opens a batch key sealed to the tenant's quarantine public key and returns it sealed to the caller, in the same HPKE scheme. The batch key never appears in clear in a response, a log or the access log.
 - HTTPS is required (TLS 1.2 or later, certificate reloaded from disk without restart, optional client certificates). Plain HTTP is accepted only with `VAULT_ALLOW_PLAINTEXT_HTTP=true`, for a proxy or service mesh that terminates TLS in front of the vault; the vault logs a warning on every start in that mode.
-- Each client key can be limited to some tenants and is read-only unless its scope ends in `:write`. Requests are rate-limited per client key, key creation has its own lower limit, and addresses that keep failing authentication are throttled.
+- Each client key can be limited to some tenants and is read-only unless its scope ends in `:provision` (also provisions tenants) or `:write` (also creates new generations). Requests are rate-limited per client key, key creation has its own lower limit, and addresses that keep failing authentication are throttled.
 - Errors, logs and responses never include master keys, tenant keys, batch keys, private keys or request bodies.
 
 What you must still take care of:
@@ -73,7 +73,7 @@ Every setting comes from the environment. Secrets can come from files (`*_FILE`)
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `VAULT_MASTER_KEYS` / `VAULT_MASTER_KEYS_FILE` | exactly one | | Comma-separated `id:base64-key` entries, 32 bytes each. The first entry is the current master key; the others only unwrap keys during a rotation. Prefer the file form (mode 0400); the vault warns when a secret file is readable by group or others. |
-| `VAULT_CLIENT_PUBLIC_KEYS` / `VAULT_CLIENT_PUBLIC_KEYS_FILE` | exactly one | | Semicolon-separated `id=<public key line>@<tenants>[:write]` entries; see [Client keys](#client-keys). Public keys are not secrets. The file is re-read every 15 seconds, so keys can be added or revoked without a restart. |
+| `VAULT_CLIENT_PUBLIC_KEYS` / `VAULT_CLIENT_PUBLIC_KEYS_FILE` | exactly one | | Semicolon-separated `id=<public key line>@<tenants>[:read\|:provision\|:write]` entries; see [Client keys](#client-keys). Public keys are not secrets. The file is re-read every 15 seconds, so keys can be added or revoked without a restart. |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes, unless plaintext is allowed | | PEM certificate (with chain) and private key. Both files are checked for changes every 30 seconds and reloaded. |
 | `VAULT_TLS_CLIENT_CA_FILE` | no | | PEM bundle; when set, clients must also present a TLS certificate signed by it. |
 | `VAULT_ALLOW_PLAINTEXT_HTTP` | no | `false` | `true` serves plain HTTP (only behind a proxy or mesh that terminates TLS) and also allows an `http://` backup endpoint. |
@@ -115,14 +115,25 @@ Generate a pair with `idunio-vault generate-client-key` (the private line goes t
 Register the public line in `VAULT_CLIENT_PUBLIC_KEYS`:
 
 ```
-app-2026-12=ed25519:...x25519:...@*;reporting=ed25519:...x25519:...@acme|globex;operator=ed25519:...x25519:...@*:write
+app-2026-12=ed25519:...x25519:...@*;reporting=ed25519:...x25519:...@acme|globex;idunio=ed25519:...x25519:...@*:provision;operator=ed25519:...x25519:...@*:write
 ```
 
-- `id` (1 to 64 characters from `A-Z a-z 0-9 . _ -`) is what the client sends in `Vault-Client-Key-Id` and what the access log records.
+- `id` (1 to 64 characters from `A-Z a-z 0-9 . _ -`) is what the client sends in `Vault-Client-Key-Id` and what the access log records, together with the scope of the key.
 - `@*` allows every tenant; `@acme|globex` allows only those tenants. The `@` part is required.
 - **Without a suffix the key is read-only**: it reads keys, lists them, reads the quarantine public key and unseals quarantine batches, but never creates or rotates a key. `:read` is accepted and means the same.
-- `:write` also allows provisioning tenants and creating new generations. Give it only to the operator key you use with `idunio-vault admin`, never to an application.
+- `:provision` allows everything `:read` allows **and** [provisioning a tenant](#provision-a-tenant-provision-or-write): it creates only the index, encryption and quarantine keys the tenant lacks, and repeating it changes nothing. It never creates a new generation, so it cannot replace an active key, and it cannot read `/v1/status`; those answer `403 client_key_is_provision_only`. Give it to an application that onboards its own tenants.
+- `:write` allows everything `:provision` allows, plus creating new generations and reading `/v1/status`. Give it only to the operator key you use with `idunio-vault admin`, never to an application.
 - To rotate a client key without downtime, add a second entry with a new id, move the client to it, then remove the old entry.
+
+### Connecting Idunio
+
+Idunio creates the keys of a new tenant itself, so its key needs `:provision`, not only `:read`. Idunio generates its key pair and shows you the public line; add it to `VAULT_CLIENT_PUBLIC_KEYS` as one entry:
+
+```
+idunio=<public line>@*:provision
+```
+
+Replace `*` with `tenant1|tenant2` to limit it to some tenants. With `:provision`, Idunio can read keys and provision the tenants it serves, but rotating a key stays with your operator key (`idunio-vault admin create-next-generation`).
 
 ## Onboarding a tenant
 
@@ -151,7 +162,7 @@ idunio-vault admin provision-tenant acme --json             # the JSON response 
 | `--timeout` | | Deadline of each request, `30s` by default. |
 | `--json` | | Print the JSON response of the vault instead of a table. |
 
-`provision-tenant` is safe to repeat: it creates only the purposes the tenant lacks and reports the others with `was_created: false`. The commands exit with `0` on success, `1` when the vault refuses (the error code, message and request id go to standard error) and `2` on a usage error.
+`provision-tenant` is safe to repeat: it creates only the purposes the tenant lacks and reports the others with `was_created: false`. An application with a `:provision` key (such as [Idunio](#connecting-idunio)) can call the same route itself instead. The commands exit with `0` on success, `1` when the vault refuses (the error code, message and request id go to standard error) and `2` on a usage error.
 
 ## Signing a request
 
@@ -298,7 +309,7 @@ Because the tenant, the quarantine key id and the batch id are bound into the se
 
 ## API v1
 
-All bodies and responses are JSON. Responses carry `Cache-Control: no-store` and an `X-Request-Id` header; error bodies repeat the request id. Every `/v1` route needs a signed request; only `/healthz` and `/readyz` are public (see [Health](#health)). Routes marked **write** need a client key whose scope ends in `:write`; all others work with a read-only key.
+All bodies and responses are JSON. Responses carry `Cache-Control: no-store` and an `X-Request-Id` header; error bodies repeat the request id. Every `/v1` route needs a signed request; only `/healthz` and `/readyz` are public (see [Health](#health)). Routes marked **provision** need a client key whose scope ends in `:provision` or `:write`; routes marked **write** need `:write`; all others work with any key, including a read-only one.
 
 Identifiers:
 
@@ -334,7 +345,7 @@ Key metadata (no key material) has `key_id`, `tenant`, `purpose`, `generation`, 
 | `GET /v1/tenants/{tenant}/keys` | read | Lists the metadata of every key of the tenant. |
 | `GET /v1/tenants/{tenant}/quarantine-public-key` | read | Returns the active quarantine public key. |
 | `POST /v1/tenants/{tenant}/quarantine-keys/unseal` | read | Opens sealed batch keys and returns them sealed to the caller. |
-| `POST /v1/tenants/{tenant}/provision-keys` | **write** | Creates the index, encryption and quarantine keys the tenant lacks. |
+| `POST /v1/tenants/{tenant}/provision-keys` | **provision** | Creates the index, encryption and quarantine keys the tenant lacks. |
 | `POST /v1/tenants/{tenant}/keys/{purpose}/create-next-generation` | **write** | Creates the next generation of one purpose and makes it active. |
 | `GET /v1/status` | **write** | Returns the detailed status of the instance for operators. |
 
@@ -421,13 +432,14 @@ Response `200`, with one entry per request entry in either list:
 
 `reason` is `quarantine_key_not_found` (no such quarantine key for this tenant) or `sealed_batch_key_does_not_open` (altered, sealed for another tenant, generation or batch id, or not 32 bytes).
 
-### Provision a tenant (write)
+### Provision a tenant (provision or write)
 
 `POST /v1/tenants/{tenant}/provision-keys` (no body)
 
-Creates generation 1 of each purpose the tenant lacks, in one transaction. Safe to repeat; concurrent calls create one key per purpose.
+Creates generation 1 of each purpose the tenant lacks, in one transaction. Safe to repeat; concurrent calls create one key per purpose. Works with a `:provision` or `:write` key; it never creates a second generation, so it never changes an active key.
 
-- `201` when at least one key was created, `200` when the tenant already had all three: `{"tenant": "acme", "keys": [{<metadata>, "was_created": true}, ...]}` in the order index, encryption, quarantine. The quarantine entry carries `public_key`. No key material is returned: applications read the keys with their own read-only key.
+- `201` when at least one key was created, `200` when the tenant already had all three: `{"tenant": "acme", "keys": [{<metadata>, "was_created": true}, ...]}` in the order index, encryption, quarantine. The quarantine entry carries `public_key`. No key material is returned: applications read the keys with a separate signed read.
+- `403` `client_key_is_read_only` for a key without `:provision` or `:write`.
 
 ### Create the next generation of a purpose (write)
 
@@ -436,12 +448,13 @@ Creates generation 1 of each purpose the tenant lacks, in one transaction. Safe 
 Creates the next generation of `index`, `encryption` or `quarantine` and makes it active. The previous key stays readable by id with `"is_active": false`.
 
 - `201` `{"key": {<metadata>}}`; for `quarantine`, with `public_key`.
+- `403` `client_key_is_provision_only` for a `:provision` key, `client_key_is_read_only` for a read-only key.
 
 ### Get the vault status (write)
 
 `GET /v1/status` (no body)
 
-Answers `200` whether or not the instance is ready, so an operator can see why `/readyz` fails; a read-only key gets `403 client_key_is_read_only`.
+Answers `200` whether or not the instance is ready, so an operator can see why `/readyz` fails; a read-only key gets `403 client_key_is_read_only` and a `:provision` key `403 client_key_is_provision_only`.
 
 ```json
 {
@@ -506,8 +519,9 @@ Every error has the shape `{"error": {"code": "...", "message": "...", "request_
 | 401 | `request_signed_before_vault_start` | The timestamp is earlier than the start of the vault process; sign again. |
 | 401 | `request_nonce_reused` | The nonce was already used. |
 | 403 | `tenant_not_allowed_for_client_key` | The client key is not allowed to use that tenant. |
-| 403 | `client_key_is_read_only` | A key without `:write` tried to provision or create a key, or to read `/v1/status`. |
-| 404 | `tenant_key_not_provisioned` | The tenant has no key of that purpose; provision it with a `:write` key. |
+| 403 | `client_key_is_read_only` | A key without `:provision` or `:write` tried to provision a tenant, or a key without `:write` tried to create a new generation or read `/v1/status`. |
+| 403 | `client_key_is_provision_only` | A `:provision` key tried to create a new generation or to read `/v1/status`; those need `:write`. |
+| 404 | `tenant_key_not_provisioned` | The tenant has no key of that purpose; provision it with a `:provision` or `:write` key. |
 | 404 | `tenant_key_not_found` | No such key for that tenant and purpose. |
 | 404 | `route_not_found` | No route for this method and path. |
 | 413 | `request_body_too_large` | The body exceeds 1 MiB. |

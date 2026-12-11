@@ -50,11 +50,12 @@ const (
 	BackupSchemeS3  = "s3"
 	BackupSchemeGCS = "gs"
 
-	allTenantsWildcard = "*"
-	readScopeSuffix    = ":read"
-	writeScopeSuffix   = ":write"
-	tenantSeparator    = "|"
-	clientKeyEntryForm = "id=<public key line>@<tenant1|tenant2 or *>[:write]"
+	allTenantsWildcard   = "*"
+	readScopeSuffix      = ":read"
+	provisionScopeSuffix = ":provision"
+	writeScopeSuffix     = ":write"
+	tenantSeparator      = "|"
+	clientKeyEntryForm   = "id=<public key line>@<tenant1|tenant2 or *>[:read|:provision|:write]"
 )
 
 var (
@@ -327,7 +328,7 @@ func ReadClientPublicKeysFile(path string, readFile func(string) ([]byte, error)
 
 func ParseClientPublicKeys(raw string) ([]clientauth.ClientKey, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("%s or %s is required: a semicolon-separated list of %s entries; entries are read-only unless they end in :write", EnvClientPublicKeys, EnvClientPublicKeysFile, clientKeyEntryForm)
+		return nil, fmt.Errorf("%s or %s is required: a semicolon-separated list of %s entries; entries are read-only unless they end in :provision or :write", EnvClientPublicKeys, EnvClientPublicKeysFile, clientKeyEntryForm)
 	}
 	var problems []error
 	var clientKeys []clientauth.ClientKey
@@ -386,13 +387,16 @@ func parseAccessScope(raw string) (clientauth.AccessScope, error) {
 	raw = strings.TrimSpace(raw)
 	switch {
 	case strings.HasSuffix(raw, writeScopeSuffix):
-		scope.CanWrite = true
+		scope.Level = clientauth.AccessLevelWrite
 		raw = strings.TrimSuffix(raw, writeScopeSuffix)
+	case strings.HasSuffix(raw, provisionScopeSuffix):
+		scope.Level = clientauth.AccessLevelProvision
+		raw = strings.TrimSuffix(raw, provisionScopeSuffix)
 	case strings.HasSuffix(raw, readScopeSuffix):
 		raw = strings.TrimSuffix(raw, readScopeSuffix)
 	}
 	if strings.Contains(raw, ":") {
-		return clientauth.AccessScope{}, errors.New("the only scope suffixes are :write (create keys) and :read (the default, read-only)")
+		return clientauth.AccessScope{}, errors.New("the only scope suffixes are :read (the default, read-only), :provision (read and provision tenants) and :write (also create new generations)")
 	}
 	if raw == allTenantsWildcard {
 		scope.AllTenants = true

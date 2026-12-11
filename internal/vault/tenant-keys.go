@@ -34,20 +34,22 @@ const (
 	ActionUnsealQuarantineBatchKey = "unseal_quarantine_batch_key"
 	ActionRewrapTenantKey          = "rewrap_tenant_key"
 
-	OutcomeCreated            = "created"
-	OutcomeAlreadyProvisioned = "already_provisioned"
-	OutcomeReturned           = "returned"
-	OutcomeListed             = "listed"
-	OutcomeNotFound           = "not_found"
-	OutcomeNotProvisioned     = "not_provisioned"
-	OutcomeTenantMismatch     = "tenant_mismatch"
-	OutcomeTenantNotAllowed   = "tenant_not_allowed"
-	OutcomeReadOnlyClient     = "read_only_client"
-	OutcomeUnwrapFailed       = "unwrap_failed"
-	OutcomeDoesNotOpen        = "does_not_open"
-	OutcomeRewrapped          = "rewrapped"
+	OutcomeCreated             = "created"
+	OutcomeAlreadyProvisioned  = "already_provisioned"
+	OutcomeReturned            = "returned"
+	OutcomeListed              = "listed"
+	OutcomeNotFound            = "not_found"
+	OutcomeNotProvisioned      = "not_provisioned"
+	OutcomeTenantMismatch      = "tenant_mismatch"
+	OutcomeTenantNotAllowed    = "tenant_not_allowed"
+	OutcomeReadOnlyClient      = "read_only_client"
+	OutcomeProvisionOnlyClient = "provision_only_client"
+	OutcomeUnwrapFailed        = "unwrap_failed"
+	OutcomeDoesNotOpen         = "does_not_open"
+	OutcomeRewrapped           = "rewrapped"
 
 	RewrapCommandClientKeyID = "rewrap-master-key-command"
+	RewrapCommandScope       = "maintenance_command"
 )
 
 var (
@@ -224,13 +226,28 @@ func (s *Service) authorizeTenant(ctx context.Context, caller Caller, action, te
 }
 
 func (s *Service) authorizeWrite(ctx context.Context, caller Caller, action, tenant string) error {
-	if caller.Scope.CanWrite {
+	if caller.Scope.CanWrite() {
 		return nil
 	}
-	if err := s.appendAccessLog(ctx, caller, action, OutcomeReadOnlyClient, tenant, ""); err != nil {
+	return s.refuseScope(ctx, caller, action, tenant)
+}
+
+func (s *Service) authorizeProvision(ctx context.Context, caller Caller, action, tenant string) error {
+	if caller.Scope.CanProvision() {
+		return nil
+	}
+	return s.refuseScope(ctx, caller, action, tenant)
+}
+
+func (s *Service) refuseScope(ctx context.Context, caller Caller, action, tenant string) error {
+	outcome, refusal := OutcomeReadOnlyClient, ErrReadOnlyClient
+	if caller.Scope.CanProvision() {
+		outcome, refusal = OutcomeProvisionOnlyClient, ErrProvisionOnlyClient
+	}
+	if err := s.appendAccessLog(ctx, caller, action, outcome, tenant, ""); err != nil {
 		return err
 	}
-	return ErrReadOnlyClient
+	return refusal
 }
 
 func (s *Service) GetActiveTenantKey(ctx context.Context, caller Caller, tenant, purpose string) (TenantKey, error) {
@@ -280,7 +297,7 @@ func (s *Service) ProvisionTenant(ctx context.Context, caller Caller, tenant str
 	if err := s.authorizeTenant(ctx, caller, ActionProvisionTenantKeys, tenant, ""); err != nil {
 		return nil, err
 	}
-	if err := s.authorizeWrite(ctx, caller, ActionProvisionTenantKeys, tenant); err != nil {
+	if err := s.authorizeProvision(ctx, caller, ActionProvisionTenantKeys, tenant); err != nil {
 		return nil, err
 	}
 	s.maintenance.RLock()
@@ -656,6 +673,7 @@ func (s *Service) accessLogEntry(caller Caller, action, outcome, tenant, keyID s
 	return store.AccessLogEntry{
 		OccurredAt:  s.now().UTC(),
 		ClientKeyID: caller.ClientKeyID,
+		ClientScope: caller.Scope.Level.Name(),
 		Action:      action,
 		Tenant:      tenant,
 		KeyID:       keyID,

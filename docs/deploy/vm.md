@@ -61,15 +61,17 @@ caller and never in this repository, in the `.env` file or in a log. The
 public half goes into `VAULT_CLIENT_PUBLIC_KEYS`, a semicolon-separated list:
 
 ```text
-app=<public key>@tenant-a|tenant-b;operator=<public key>@*:write
+app=<public key>@tenant-a|tenant-b;idunio=<public key>@*:provision;operator=<public key>@*:write
 ```
 
 - `id` is a short name you choose and is what the access log records.
 - After `@` (required) come the tenants the caller may use, separated by `|`;
   `*` means every tenant.
 - Without a suffix the caller is read-only: it reads keys and never creates
-  one. The suffix `:write` is for the operator key that provisions tenants and
-  rotates keys with `idunio-vault admin`; do not give it to applications.
+  one. The suffix `:provision` also creates the first keys of a tenant that
+  lacks them, never a new generation; Idunio needs it. The suffix `:write` is
+  for the operator key that rotates keys with `idunio-vault admin`; do not give
+  it to applications.
 - Several entries allow replacing the key of a caller without downtime.
 
 Public keys are not secrets. Keep the master key in your password manager or
@@ -139,7 +141,7 @@ AWS_SECRET_ACCESS_KEY=<secret access key>
 |---|---|---|
 | `VAULT_MASTER_KEYS_FILE` | one of the two | file with the comma-separated `id:key-base64` list (32 bytes each); the first is the current key |
 | `VAULT_MASTER_KEYS` | one of the two | the same list as an environment variable. The deployment files use the file form only. |
-| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:write]`; public keys, not secrets |
+| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:read\|:provision\|:write]`; public keys, not secrets |
 | `VAULT_CLIENT_PUBLIC_KEYS_FILE` | one of the two | file with the same list |
 | `VAULT_LISTEN_ADDR` | no, `:8080` | HTTP listen address |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes | certificate chain and private key; without them the vault refuses to start |

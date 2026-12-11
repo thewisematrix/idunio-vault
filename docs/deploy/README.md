@@ -55,7 +55,7 @@ process runs as a non-root user (UID `65532`) and reads and writes only
 |---|---|---|
 | `VAULT_MASTER_KEYS_FILE` | one of the two | file with the comma-separated `id:key-base64` list (32 bytes each); the first is the current key |
 | `VAULT_MASTER_KEYS` | one of the two | the same list as an environment variable; the deployment files use the file form only |
-| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:write]`; public keys, not secrets |
+| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:read\|:provision\|:write]`; public keys, not secrets |
 | `VAULT_CLIENT_PUBLIC_KEYS_FILE` | one of the two | file with the same list |
 | `VAULT_LISTEN_ADDR` | no, `:8080` | HTTP listen address |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes unless plaintext is allowed | certificate chain and private key, PEM; reloaded when the files change |
@@ -69,12 +69,14 @@ process runs as a non-root user (UID `65532`) and reads and writes only
 | `VAULT_ACCESS_LOG_RETENTION_DAYS` | no, `400` | how long the access log is kept |
 | `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` | no, `5m` | how often the vault writes the hash of the newest access log entry to the bucket (10s to 24h) |
 
-A caller entry is `id=<public key>@<tenants>` or `id=<public key>@<tenants>:write`.
-After `@` (required) come the tenants the caller may use, separated by `|`; `*`
-is every tenant. Without a suffix the caller is **read-only**: it reads the
-keys of its tenants but never creates or rotates one. `:write` is for the key
-you onboard tenants and rotate keys with (`idunio-vault admin`); keep it away
-from the applications. The public key format and the signed request are in the
+A caller entry is `id=<public key>@<tenants>`, `id=<public key>@<tenants>:provision`
+or `id=<public key>@<tenants>:write`. After `@` (required) come the tenants the
+caller may use, separated by `|`; `*` is every tenant. Without a suffix the
+caller is **read-only**: it reads the keys of its tenants but never creates or
+rotates one. `:provision` also creates the first keys of a tenant that lacks
+them (Idunio needs it: `idunio=<public key>@*:provision`), but never rotates a
+key. `:write` is for the key you rotate keys with (`idunio-vault admin`); keep
+it away from the applications. The public key format and the signed request are in the
 README of the repository.
 
 Bucket credentials come from the standard variables of each cloud
