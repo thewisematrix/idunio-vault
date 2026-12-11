@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -781,6 +782,75 @@ func TestSecondInstanceOnTheSamePrefixIsRefused(t *testing.T) {
 	tv.stop()
 	if err := second.tryStart(); err != nil {
 		t.Fatalf("second instance could not start after the first released the lease: %v", err)
+	}
+}
+
+func TestStopWhileWaitingForTheLeaseIsACleanStop(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	standby := newTestVault(t)
+	standby.memory = tv.memory
+	standby.faults = tv.faults
+	options := standby.options()
+	options.WaitForLease = true
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		instance, err := app.Start(ctx, options)
+		if instance != nil {
+			_ = instance.Close(context.Background())
+		}
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(standby.logs.String(), "waiting for the instance lease") {
+		if time.Now().After(deadline) {
+			t.Fatalf("standby never waited for the lease; logs: %s", standby.logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, app.ErrStopRequested) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want a stop requested during start-up", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("standby did not stop after the stop request")
+	}
+}
+
+func TestRealLeaseErrorIsNotACleanStop(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	second := newTestVault(t)
+	second.memory = tv.memory
+	second.faults = tv.faults
+	err := second.tryStart()
+	var held *backup.LeaseHeldError
+	if !errors.As(err, &held) || errors.Is(err, app.ErrStopRequested) {
+		t.Fatalf("got %v, want LeaseHeldError as a real error", err)
+	}
+}
+
+func TestStopRequestedDuringStartKeepsRealFailures(t *testing.T) {
+	live := context.Background()
+	if err := app.StopRequestedDuringStart(live, errInjectedFault); errors.Is(err, app.ErrStopRequested) || !errors.Is(err, errInjectedFault) {
+		t.Fatalf("failure without a stop request: got %v", err)
+	}
+	if err := app.StopRequestedDuringStart(live, nil); err != nil {
+		t.Fatalf("no failure: got %v", err)
+	}
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := app.StopRequestedDuringStart(stopped, fmt.Errorf("restore the database: %w", context.Canceled))
+	if !errors.Is(err, app.ErrStopRequested) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("failure after a stop request: got %v", err)
+	}
+	if again := app.StopRequestedDuringStart(stopped, err); again != err {
+		t.Fatalf("wrapped twice: got %v", again)
 	}
 }
 

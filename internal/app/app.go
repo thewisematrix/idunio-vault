@@ -31,6 +31,15 @@ const (
 	accessLogVerificationEntries = 10000
 )
 
+var ErrStopRequested = errors.New("stop requested during start-up")
+
+func StopRequestedDuringStart(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil || errors.Is(err, ErrStopRequested) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrStopRequested, err)
+}
+
 type Dependencies struct {
 	Objects               objectstore.ObjectStore
 	ObjectPrefix          string
@@ -98,6 +107,11 @@ func DatabasePath(cfg config.Config) string {
 }
 
 func Start(ctx context.Context, options Options) (*Instance, error) {
+	instance, err := start(ctx, options)
+	return instance, StopRequestedDuringStart(ctx, err)
+}
+
+func start(ctx context.Context, options Options) (*Instance, error) {
 	cfg := options.Config
 	dependencies := options.Dependencies
 	logger := options.Logger

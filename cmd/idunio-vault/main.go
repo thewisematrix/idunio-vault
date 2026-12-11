@@ -147,7 +147,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 
 	fatal := make(chan error, 1)
 	var instance *app.Instance
-	startErr := func() error {
+	startErr := app.StopRequestedDuringStart(ctx, func() error {
 		dependencies, err := loadDependencies(ctx, cfg)
 		if err != nil {
 			return err
@@ -160,7 +160,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 			WaitForLease: true,
 		})
 		return err
-	}()
+	}())
 	if startErr == nil {
 		instance.RunBackgroundJobs(func(err error) {
 			select {
@@ -173,7 +173,10 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	}
 
 	serveErr := startErr
-	if serveErr == nil {
+	if errors.Is(startErr, app.ErrStopRequested) {
+		logger.Info("shutdown signal received during start-up", "detail", startErr.Error())
+		serveErr = nil
+	} else if serveErr == nil {
 		select {
 		case err := <-serverErrors:
 			if !errors.Is(err, http.ErrServerClosed) {
