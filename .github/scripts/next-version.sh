@@ -17,6 +17,7 @@ fi
 bump=""
 count=0
 while IFS= read -r -d $'\x1e' record; do
+  record="${record#$'\n'}"
   subject="${record%%$'\x1f'*}"
   body="${record#*$'\x1f'}"
   count=$((count + 1))

@@ -10,6 +10,7 @@ bullets() {
   local pattern="$1"
   local subject body
   while IFS= read -r -d $'\x1e' record; do
+    record="${record#$'\n'}"
     subject="${record%%$'\x1f'*}"
     body="${record#*$'\x1f'}"
     if [[ "$subject" =~ $breaking_subject || "$body" =~ $breaking_body ]]; then
@@ -24,6 +25,7 @@ bullets() {
 breaking() {
   local subject body
   while IFS= read -r -d $'\x1e' record; do
+    record="${record#$'\n'}"
     subject="${record%%$'\x1f'*}"
     body="${record#*$'\x1f'}"
     if [[ "$subject" =~ $breaking_subject || "$body" =~ $breaking_body ]]; then
