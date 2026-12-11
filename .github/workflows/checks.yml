@@ -1,0 +1,125 @@
+name: checks
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.26.12"
+  GOVULNCHECK_VERSION: v1.11.0
+  TERRAFORM_VERSION: 1.17.3
+  IMAGE: ghcr.io/thewisematrix/idunio-vault
+
+jobs:
+  go:
+    name: Go format, vet and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Go (actions/setup-go v7.1.0)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Check gofmt
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            printf 'Files are not formatted with gofmt:\n%s\n' "$files"
+            exit 1
+          fi
+      - name: Check go mod tidy
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Go (actions/setup-go v7.1.0)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@${{ env.GOVULNCHECK_VERSION }}
+      - name: Scan
+        run: govulncheck ./...
+
+  terraform:
+    name: Terraform format and validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Terraform (hashicorp/setup-terraform v4.0.1)
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Check terraform fmt
+        run: terraform fmt -check -recursive deploy/terraform
+      - name: Validate AWS module
+        working-directory: deploy/terraform/aws
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: Validate GCP module
+        working-directory: deploy/terraform/gcp
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+  vm-scripts:
+    name: VM script smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: AWS VM scripts
+        run: deploy/terraform/aws/scripts/smoke-test-vm-scripts.sh
+      - name: GCP VM scripts
+        run: deploy/terraform/gcp/scripts/smoke-test-vm-scripts.sh
+
+  image:
+    name: Docker build (${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64, linux/arm64' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 30 }}
+    if: github.ref_type != 'tag'
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up QEMU (docker/setup-qemu-action v4.4.0)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+      - name: Set up Docker Buildx (docker/setup-buildx-action v4.4.1)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Build the image without publishing (docker/build-push-action v7.4.0)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          push: false
+          tags: ${{ env.IMAGE }}:check
+          cache-from: type=gha,scope=idunio-vault
+          cache-to: type=gha,mode=max,scope=idunio-vault
