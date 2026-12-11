@@ -10,8 +10,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/thewisematrix/idunio-vault/internal/backup"
+	"github.com/thewisematrix/idunio-vault/internal/clientauth"
 	"github.com/thewisematrix/idunio-vault/internal/keywrap"
 	"github.com/thewisematrix/idunio-vault/internal/store"
 )
@@ -34,10 +37,12 @@ const (
 	OutcomeReturned         = "returned"
 	OutcomeNotFound         = "not_found"
 	OutcomeTenantMismatch   = "tenant_mismatch"
+	OutcomeTenantNotAllowed = "tenant_not_allowed"
+	OutcomeReadOnlyClient   = "read_only_client"
 	OutcomeUnwrapFailed     = "unwrap_failed"
 	OutcomeRewrapped        = "rewrapped"
 
-	RewrapCommandAccessTokenID = "rewrap-master-key-command"
+	RewrapCommandClientKeyID = "rewrap-master-key-command"
 )
 
 var (
@@ -47,21 +52,29 @@ var (
 )
 
 type DataKeyBackup interface {
-	Put(ctx context.Context, record store.DataKeyRecord) error
+	Put(ctx context.Context, record store.DataKeyRecord, committed bool) error
 	Delete(ctx context.Context, keyID string) error
-	List(ctx context.Context) ([]store.DataKeyRecord, error)
+	List(ctx context.Context) ([]backup.BackedUpDataKey, error)
+}
+
+type CreationLimiter interface {
+	AllowCreation(clientKeyID string) bool
 }
 
 type Caller struct {
-	AccessTokenID string
+	ClientKeyID string
+	RemoteAddr  string
+	RequestID   string
+	Scope       clientauth.AccessScope
 }
 
 type DataKey struct {
-	KeyID     string
-	Tenant    string
-	Material  []byte
-	IsActive  bool
-	CreatedAt time.Time
+	KeyID      string
+	Tenant     string
+	Generation int64
+	Material   []byte
+	IsActive   bool
+	CreatedAt  time.Time
 }
 
 type DataKeyReference struct {
@@ -81,16 +94,31 @@ type BatchResult struct {
 }
 
 type Service struct {
-	store         *store.Store
-	keyring       *keywrap.Keyring
-	backup        DataKeyBackup
-	logger        *slog.Logger
-	now           func() time.Time
-	creationMutex sync.Mutex
+	store           *store.Store
+	keyring         *keywrap.Keyring
+	backup          DataKeyBackup
+	logger          *slog.Logger
+	now             func() time.Time
+	creationLimiter CreationLimiter
+	tenantLocks     *tenantLocks
+	maintenance     sync.RWMutex
+	creationsPaused atomic.Bool
+
+	pendingMarkersMutex sync.Mutex
+	pendingMarkers      map[string]bool
 }
 
-func NewService(dataStore *store.Store, keyring *keywrap.Keyring, backup DataKeyBackup, logger *slog.Logger) *Service {
-	return &Service{store: dataStore, keyring: keyring, backup: backup, logger: logger, now: time.Now}
+func NewService(dataStore *store.Store, keyring *keywrap.Keyring, dataKeyBackup DataKeyBackup, creationLimiter CreationLimiter, logger *slog.Logger) *Service {
+	return &Service{
+		store:           dataStore,
+		keyring:         keyring,
+		backup:          dataKeyBackup,
+		logger:          logger,
+		now:             time.Now,
+		creationLimiter: creationLimiter,
+		tenantLocks:     newTenantLocks(),
+		pendingMarkers:  map[string]bool{},
+	}
 }
 
 func ValidateTenant(tenant string) error {
@@ -115,16 +143,45 @@ func newKeyID() (string, error) {
 	return keyIDPrefix + strings.ToLower(keyIDEncoding.EncodeToString(random)), nil
 }
 
-func (s *Service) GetOrCreateActiveDataKey(ctx context.Context, caller Caller, tenant string) (DataKey, bool, error) {
+func (s *Service) PauseCreations(paused bool) {
+	s.creationsPaused.Store(paused)
+}
+
+func (s *Service) CreationsPaused() bool {
+	return s.creationsPaused.Load()
+}
+
+func (s *Service) authorizeTenant(ctx context.Context, caller Caller, action, tenant, keyID string) error {
 	if err := ValidateTenant(tenant); err != nil {
+		return err
+	}
+	if caller.Scope.AllowsTenant(tenant) {
+		return nil
+	}
+	if err := s.appendAccessLog(ctx, caller, action, OutcomeTenantNotAllowed, tenant, keyID); err != nil {
+		return err
+	}
+	return ErrTenantNotAllowed
+}
+
+func (s *Service) GetOrCreateActiveDataKey(ctx context.Context, caller Caller, tenant string) (DataKey, bool, error) {
+	if err := s.authorizeTenant(ctx, caller, ActionGetOrCreateActiveDataKey, tenant, ""); err != nil {
 		return DataKey{}, false, err
 	}
 	if dataKey, found, err := s.revealActiveDataKey(ctx, caller, tenant); found || err != nil {
 		return dataKey, false, err
 	}
+	if caller.Scope.ReadOnly {
+		if err := s.appendAccessLog(ctx, caller, ActionGetOrCreateActiveDataKey, OutcomeReadOnlyClient, tenant, ""); err != nil {
+			return DataKey{}, false, err
+		}
+		return DataKey{}, false, ErrReadOnlyClient
+	}
 
-	s.creationMutex.Lock()
-	defer s.creationMutex.Unlock()
+	s.maintenance.RLock()
+	defer s.maintenance.RUnlock()
+	unlock := s.tenantLocks.lock(tenant)
+	defer unlock()
 	if dataKey, found, err := s.revealActiveDataKey(ctx, caller, tenant); found || err != nil {
 		return dataKey, false, err
 	}
@@ -148,15 +205,34 @@ func (s *Service) revealActiveDataKey(ctx context.Context, caller Caller, tenant
 }
 
 func (s *Service) CreateDataKey(ctx context.Context, caller Caller, tenant string) (DataKey, error) {
-	if err := ValidateTenant(tenant); err != nil {
+	if err := s.authorizeTenant(ctx, caller, ActionCreateDataKey, tenant, ""); err != nil {
 		return DataKey{}, err
 	}
-	s.creationMutex.Lock()
-	defer s.creationMutex.Unlock()
+	if caller.Scope.ReadOnly {
+		if err := s.appendAccessLog(ctx, caller, ActionCreateDataKey, OutcomeReadOnlyClient, tenant, ""); err != nil {
+			return DataKey{}, err
+		}
+		return DataKey{}, ErrReadOnlyClient
+	}
+	s.maintenance.RLock()
+	defer s.maintenance.RUnlock()
+	unlock := s.tenantLocks.lock(tenant)
+	defer unlock()
 	return s.createActiveDataKey(ctx, caller, tenant, ActionCreateDataKey)
 }
 
 func (s *Service) createActiveDataKey(ctx context.Context, caller Caller, tenant, action string) (DataKey, error) {
+	if s.creationsPaused.Load() {
+		return DataKey{}, ErrCreationPaused
+	}
+	if s.creationLimiter != nil && !s.creationLimiter.AllowCreation(caller.ClientKeyID) {
+		s.logger.Warn("data key creation rate limit reached", "client_key_id", caller.ClientKeyID, "tenant", tenant, "request_id", caller.RequestID)
+		return DataKey{}, ErrCreationRateLimited
+	}
+	newestGeneration, err := s.store.MaxGeneration(ctx, tenant)
+	if err != nil {
+		return DataKey{}, err
+	}
 	material := make([]byte, DataKeySize)
 	if _, err := rand.Read(material); err != nil {
 		return DataKey{}, fmt.Errorf("generate data key: %w", err)
@@ -165,58 +241,85 @@ func (s *Service) createActiveDataKey(ctx context.Context, caller Caller, tenant
 	if err != nil {
 		return DataKey{}, err
 	}
-	wrappedKey, masterKeyID, err := s.keyring.Wrap(material, keyID, tenant)
-	if err != nil {
-		return DataKey{}, err
-	}
 	createdAt := s.now().UTC()
 	record := store.DataKeyRecord{
-		KeyID:       keyID,
-		Tenant:      tenant,
-		WrappedKey:  wrappedKey,
-		MasterKeyID: masterKeyID,
-		IsActive:    true,
-		CreatedAt:   createdAt,
+		KeyID:      keyID,
+		Tenant:     tenant,
+		Generation: newestGeneration + 1,
+		WrapFormat: keywrap.WrapFormatCurrent,
+		IsActive:   true,
+		CreatedAt:  createdAt,
 	}
-	accessLogEntry := store.AccessLogEntry{
-		OccurredAt:    createdAt,
-		AccessTokenID: caller.AccessTokenID,
-		Action:        action,
-		Tenant:        tenant,
-		KeyID:         keyID,
-		Outcome:       OutcomeCreated,
-	}
-	backupWritten := false
-	err = s.store.InsertActiveDataKey(ctx, record, accessLogEntry, func() error {
-		if err := s.backup.Put(ctx, record); err != nil {
-			return fmt.Errorf("%w: %w", ErrBackupWriteFailed, err)
-		}
-		backupWritten = true
-		return nil
-	})
+	record.WrappedKey, record.MasterKeyID, err = s.keyring.Wrap(material, record.WrapContext())
 	if err != nil {
-		if backupWritten {
-			s.removeUncommittedBackup(ctx, keyID)
-		}
+		clear(material)
+		return DataKey{}, err
+	}
+	if err := s.backup.Put(ctx, record, false); err != nil {
+		clear(material)
+		return DataKey{}, fmt.Errorf("%w: %w", ErrBackupWriteFailed, err)
+	}
+	accessLogEntry := s.accessLogEntry(caller, action, OutcomeCreated, tenant, keyID)
+	if err := s.store.InsertActiveDataKey(ctx, record, accessLogEntry); err != nil {
+		clear(material)
+		s.removeUncommittedBackup(ctx, keyID)
 		return DataKey{}, fmt.Errorf("create data key for tenant %q: %w", tenant, err)
 	}
-	s.logger.Info("data key created", "key_id", keyID, "tenant", tenant, "master_key_id", masterKeyID, "access_token_id", caller.AccessTokenID, "action", action)
-	return DataKey{KeyID: keyID, Tenant: tenant, Material: material, IsActive: true, CreatedAt: createdAt}, nil
+	if err := s.backup.Put(context.WithoutCancel(ctx), record, true); err != nil {
+		s.logger.Warn("data key created but its backup object is not yet marked as committed; it will be retried", "key_id", keyID, "tenant", tenant, "error", err)
+		s.queueCommitMarker(keyID)
+	}
+	s.logger.Info("data key created", "key_id", keyID, "tenant", tenant, "generation", record.Generation, "master_key_id", record.MasterKeyID, "client_key_id", caller.ClientKeyID, "action", action, "request_id", caller.RequestID)
+	return DataKey{KeyID: keyID, Tenant: tenant, Generation: record.Generation, Material: material, IsActive: true, CreatedAt: createdAt}, nil
 }
 
 func (s *Service) removeUncommittedBackup(ctx context.Context, keyID string) {
-	cleanupContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	if err := s.backup.Delete(cleanupContext, keyID); err != nil {
-		s.logger.Error("backup object of a data key that was not committed could not be removed; delete it from the bucket before the next restore", "key_id", keyID, "error", err)
+	if err := s.backup.Delete(context.WithoutCancel(ctx), keyID); err != nil {
+		s.logger.Warn("backup object of a data key that was not committed could not be removed; it stays marked as uncommitted and is never imported", "key_id", keyID, "error", err)
 	}
 }
 
+func (s *Service) queueCommitMarker(keyID string) {
+	s.pendingMarkersMutex.Lock()
+	defer s.pendingMarkersMutex.Unlock()
+	s.pendingMarkers[keyID] = true
+}
+
+func (s *Service) PendingCommitMarkerCount() int {
+	s.pendingMarkersMutex.Lock()
+	defer s.pendingMarkersMutex.Unlock()
+	return len(s.pendingMarkers)
+}
+
+func (s *Service) RetryCommitMarkers(ctx context.Context) error {
+	s.pendingMarkersMutex.Lock()
+	keyIDs := make([]string, 0, len(s.pendingMarkers))
+	for keyID := range s.pendingMarkers {
+		keyIDs = append(keyIDs, keyID)
+	}
+	s.pendingMarkersMutex.Unlock()
+	var problems []error
+	for _, keyID := range keyIDs {
+		record, err := s.store.DataKey(ctx, keyID)
+		if err == nil {
+			err = s.backup.Put(ctx, record, true)
+		}
+		if err != nil {
+			problems = append(problems, fmt.Errorf("data key %q: %w", keyID, err))
+			continue
+		}
+		s.pendingMarkersMutex.Lock()
+		delete(s.pendingMarkers, keyID)
+		s.pendingMarkersMutex.Unlock()
+	}
+	return errors.Join(problems...)
+}
+
 func (s *Service) GetDataKey(ctx context.Context, caller Caller, tenant, keyID string) (DataKey, error) {
-	if err := ValidateTenant(tenant); err != nil {
+	if err := ValidateKeyID(keyID); err != nil {
 		return DataKey{}, err
 	}
-	if err := ValidateKeyID(keyID); err != nil {
+	if err := s.authorizeTenant(ctx, caller, ActionGetDataKey, tenant, keyID); err != nil {
 		return DataKey{}, err
 	}
 	record, err := s.store.DataKey(ctx, keyID)
@@ -233,7 +336,7 @@ func (s *Service) GetDataKey(ctx context.Context, caller Caller, tenant, keyID s
 		if logErr := s.appendAccessLog(ctx, caller, ActionGetDataKey, OutcomeTenantMismatch, tenant, keyID); logErr != nil {
 			return DataKey{}, logErr
 		}
-		return DataKey{}, ErrDataKeyBelongsToAnotherTenant
+		return DataKey{}, ErrDataKeyNotFound
 	}
 	return s.revealAndLog(ctx, caller, ActionGetDataKey, OutcomeReturned, record)
 }
@@ -248,6 +351,7 @@ func (s *Service) GetDataKeys(ctx context.Context, caller Caller, references []D
 	seen := make(map[DataKeyReference]bool, len(references))
 	var unique []DataKeyReference
 	var keyIDs []string
+	var refused []store.AccessLogEntry
 	for index, reference := range references {
 		if err := ValidateTenant(reference.Tenant); err != nil {
 			return BatchResult{}, fmt.Errorf("data_keys[%d]: %w", index, err)
@@ -259,57 +363,74 @@ func (s *Service) GetDataKeys(ctx context.Context, caller Caller, references []D
 			continue
 		}
 		seen[reference] = true
+		if !caller.Scope.AllowsTenant(reference.Tenant) {
+			refused = append(refused, s.accessLogEntry(caller, ActionBatchGetDataKeys, OutcomeTenantNotAllowed, reference.Tenant, reference.KeyID))
+			continue
+		}
 		unique = append(unique, reference)
 		keyIDs = append(keyIDs, reference.KeyID)
+	}
+	if len(refused) > 0 {
+		if err := s.store.AppendAccessLog(ctx, refused); err != nil {
+			return BatchResult{}, fmt.Errorf("record access log: %w", err)
+		}
+		return BatchResult{}, fmt.Errorf("%w: %s", ErrTenantNotAllowed, refused[0].Tenant)
 	}
 	records, err := s.store.DataKeysByID(ctx, keyIDs)
 	if err != nil {
 		return BatchResult{}, err
 	}
-	now := s.now().UTC()
 	result := BatchResult{DataKeys: []DataKey{}, MissingDataKeys: []MissingDataKey{}}
 	entries := make([]store.AccessLogEntry, 0, len(unique))
 	var unwrapFailure error
 	for _, reference := range unique {
-		entry := store.AccessLogEntry{OccurredAt: now, AccessTokenID: caller.AccessTokenID, Action: ActionBatchGetDataKeys, Tenant: reference.Tenant, KeyID: reference.KeyID}
 		record, found := records[reference.KeyID]
+		var outcome string
 		switch {
 		case !found:
-			entry.Outcome = OutcomeNotFound
+			outcome = OutcomeNotFound
 			result.MissingDataKeys = append(result.MissingDataKeys, MissingDataKey{Tenant: reference.Tenant, KeyID: reference.KeyID, Reason: ErrDataKeyNotFound})
 		case record.Tenant != reference.Tenant:
-			entry.Outcome = OutcomeTenantMismatch
-			result.MissingDataKeys = append(result.MissingDataKeys, MissingDataKey{Tenant: reference.Tenant, KeyID: reference.KeyID, Reason: ErrDataKeyBelongsToAnotherTenant})
+			outcome = OutcomeTenantMismatch
+			result.MissingDataKeys = append(result.MissingDataKeys, MissingDataKey{Tenant: reference.Tenant, KeyID: reference.KeyID, Reason: ErrDataKeyNotFound})
 		default:
 			dataKey, err := s.reveal(record)
 			if err != nil {
-				entry.Outcome = OutcomeUnwrapFailed
+				outcome = OutcomeUnwrapFailed
 				if unwrapFailure == nil {
 					unwrapFailure = err
 				}
 			} else {
-				entry.Outcome = OutcomeReturned
+				outcome = OutcomeReturned
 				result.DataKeys = append(result.DataKeys, dataKey)
 			}
 		}
-		entries = append(entries, entry)
+		entries = append(entries, s.accessLogEntry(caller, ActionBatchGetDataKeys, outcome, reference.Tenant, reference.KeyID))
 	}
 	if err := s.store.AppendAccessLog(ctx, entries); err != nil {
+		clearDataKeys(result.DataKeys)
 		return BatchResult{}, fmt.Errorf("record access log: %w", err)
 	}
 	if unwrapFailure != nil {
+		clearDataKeys(result.DataKeys)
 		return BatchResult{}, unwrapFailure
 	}
 	return result, nil
 }
 
+func clearDataKeys(dataKeys []DataKey) {
+	for _, dataKey := range dataKeys {
+		clear(dataKey.Material)
+	}
+}
+
 func (s *Service) reveal(record store.DataKeyRecord) (DataKey, error) {
-	material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.KeyID, record.Tenant)
+	material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.WrapContext())
 	if err != nil {
 		s.logger.Error("data key could not be unwrapped", "key_id", record.KeyID, "tenant", record.Tenant, "master_key_id", record.MasterKeyID, "error", err)
 		return DataKey{}, fmt.Errorf("%w: key_id %q", ErrDataKeyUnwrapFailed, record.KeyID)
 	}
-	return DataKey{KeyID: record.KeyID, Tenant: record.Tenant, Material: material, IsActive: record.IsActive, CreatedAt: record.CreatedAt}, nil
+	return DataKey{KeyID: record.KeyID, Tenant: record.Tenant, Generation: record.Generation, Material: material, IsActive: record.IsActive, CreatedAt: record.CreatedAt}, nil
 }
 
 func (s *Service) revealAndLog(ctx context.Context, caller Caller, action, outcome string, record store.DataKeyRecord) (DataKey, error) {
@@ -321,34 +442,62 @@ func (s *Service) revealAndLog(ctx context.Context, caller Caller, action, outco
 		return DataKey{}, err
 	}
 	if err := s.appendAccessLog(ctx, caller, action, outcome, record.Tenant, record.KeyID); err != nil {
+		clear(dataKey.Material)
 		return DataKey{}, err
 	}
 	return dataKey, nil
 }
 
+func (s *Service) accessLogEntry(caller Caller, action, outcome, tenant, keyID string) store.AccessLogEntry {
+	return store.AccessLogEntry{
+		OccurredAt:  s.now().UTC(),
+		ClientKeyID: caller.ClientKeyID,
+		Action:      action,
+		Tenant:      tenant,
+		KeyID:       keyID,
+		Outcome:     outcome,
+		RemoteAddr:  caller.RemoteAddr,
+		RequestID:   caller.RequestID,
+	}
+}
+
 func (s *Service) appendAccessLog(ctx context.Context, caller Caller, action, outcome, tenant, keyID string) error {
-	entry := store.AccessLogEntry{OccurredAt: s.now().UTC(), AccessTokenID: caller.AccessTokenID, Action: action, Tenant: tenant, KeyID: keyID, Outcome: outcome}
-	if err := s.store.AppendAccessLog(ctx, []store.AccessLogEntry{entry}); err != nil {
+	if err := s.store.AppendAccessLog(ctx, []store.AccessLogEntry{s.accessLogEntry(caller, action, outcome, tenant, keyID)}); err != nil {
 		return fmt.Errorf("record access log: %w", err)
 	}
 	return nil
 }
 
-func (s *Service) VerifyAllDataKeysUnwrap(ctx context.Context) error {
+type KeyHealth struct {
+	DataKeyCount       int
+	NeedingRewrapCount int
+}
+
+func (s *Service) VerifyAllDataKeys(ctx context.Context) (KeyHealth, error) {
 	records, err := s.store.AllDataKeys(ctx)
 	if err != nil {
-		return err
+		return KeyHealth{}, err
 	}
+	health := KeyHealth{DataKeyCount: len(records)}
 	var problems []error
 	for _, record := range records {
-		if _, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.KeyID, record.Tenant); err != nil {
+		material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.WrapContext())
+		if err != nil {
 			problems = append(problems, err)
+			continue
+		}
+		clear(material)
+		if record.MasterKeyID != s.keyring.CurrentMasterKeyID() || record.WrapFormat != keywrap.WrapFormatCurrent {
+			health.NeedingRewrapCount++
 		}
 	}
 	if len(problems) > 0 {
-		return fmt.Errorf("%d of %d data keys cannot be unwrapped with the configured master keys: %w", len(problems), len(records), errors.Join(firstProblems(problems, 10)...))
+		return health, fmt.Errorf("%d of %d data keys cannot be unwrapped with the configured master keys: %w", len(problems), len(records), errors.Join(firstProblems(problems, 10)...))
 	}
-	return nil
+	if err := s.store.VerifyActiveFlags(ctx); err != nil {
+		return health, err
+	}
+	return health, nil
 }
 
 func firstProblems(problems []error, limit int) []error {

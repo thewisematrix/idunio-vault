@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/thewisematrix/idunio-vault/internal/keywrap"
 	"github.com/thewisematrix/idunio-vault/internal/store"
 )
 
@@ -14,15 +15,15 @@ type RewrapResult struct {
 }
 
 func (s *Service) RewrapAllDataKeysWithCurrentMasterKey(ctx context.Context) (RewrapResult, error) {
-	s.creationMutex.Lock()
-	defer s.creationMutex.Unlock()
+	s.maintenance.Lock()
+	defer s.maintenance.Unlock()
 	result := RewrapResult{CurrentMasterKeyID: s.keyring.CurrentMasterKeyID()}
 	records, err := s.store.AllDataKeys(ctx)
 	if err != nil {
 		return result, err
 	}
 	for _, record := range records {
-		if record.MasterKeyID == result.CurrentMasterKeyID {
+		if record.MasterKeyID == result.CurrentMasterKeyID && record.WrapFormat == keywrap.WrapFormatCurrent {
 			result.AlreadyCurrentCount++
 			continue
 		}
@@ -35,34 +36,24 @@ func (s *Service) RewrapAllDataKeysWithCurrentMasterKey(ctx context.Context) (Re
 }
 
 func (s *Service) rewrapDataKey(ctx context.Context, record store.DataKeyRecord) error {
-	material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.KeyID, record.Tenant)
+	material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.WrapContext())
 	if err != nil {
 		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
 	}
-	wrappedKey, masterKeyID, err := s.keyring.Wrap(material, record.KeyID, record.Tenant)
-	if err != nil {
-		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
-	}
+	defer clear(material)
 	rewrapped := record
-	rewrapped.WrappedKey = wrappedKey
-	rewrapped.MasterKeyID = masterKeyID
-	accessLogEntry := store.AccessLogEntry{
-		OccurredAt:    s.now().UTC(),
-		AccessTokenID: RewrapCommandAccessTokenID,
-		Action:        ActionRewrapDataKey,
-		Tenant:        record.Tenant,
-		KeyID:         record.KeyID,
-		Outcome:       OutcomeRewrapped,
-	}
-	err = s.store.ReplaceWrappedKey(ctx, record.KeyID, record.MasterKeyID, wrappedKey, masterKeyID, accessLogEntry, func() error {
-		if err := s.backup.Put(ctx, rewrapped); err != nil {
-			return fmt.Errorf("%w: %w", ErrBackupWriteFailed, err)
-		}
-		return nil
-	})
+	rewrapped.WrapFormat = keywrap.WrapFormatCurrent
+	rewrapped.WrappedKey, rewrapped.MasterKeyID, err = s.keyring.Wrap(material, rewrapped.WrapContext())
 	if err != nil {
 		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
 	}
-	s.logger.Info("data key rewrapped", "key_id", record.KeyID, "tenant", record.Tenant, "previous_master_key_id", record.MasterKeyID, "master_key_id", masterKeyID)
+	if err := s.backup.Put(ctx, rewrapped, true); err != nil {
+		return fmt.Errorf("rewrap data key %q: %w: %w", record.KeyID, ErrBackupWriteFailed, err)
+	}
+	caller := Caller{ClientKeyID: RewrapCommandClientKeyID}
+	if err := s.store.ReplaceWrappedKey(ctx, record, rewrapped, s.accessLogEntry(caller, ActionRewrapDataKey, OutcomeRewrapped, record.Tenant, record.KeyID)); err != nil {
+		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
+	}
+	s.logger.Info("data key rewrapped", "key_id", record.KeyID, "tenant", record.Tenant, "previous_master_key_id", record.MasterKeyID, "previous_wrap_format", record.WrapFormat, "master_key_id", rewrapped.MasterKeyID)
 	return nil
 }
