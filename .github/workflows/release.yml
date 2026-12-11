@@ -1,0 +1,227 @@
+name: release
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26.12"
+  COSIGN_VERSION: v2.6.6
+  IMAGE: ghcr.io/thewisematrix/idunio-vault
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  checks:
+    name: Checks
+    uses: ./.github/workflows/checks.yml
+
+  version:
+    name: Next version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: checks
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+      previous: ${{ steps.next.outputs.previous }}
+      channel: ${{ steps.next.outputs.channel }}
+    steps:
+      - name: Checkout the full history (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Compute the next version
+        id: next
+        run: bash .github/scripts/next-version.sh
+
+  image:
+    name: Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: [checks, version]
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Create the tag
+        env:
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            exit 0
+          fi
+          git tag "${TAG}"
+          git push origin "refs/tags/${TAG}"
+      - name: Set up QEMU (docker/setup-qemu-action v4.4.0)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+      - name: Set up Docker Buildx (docker/setup-buildx-action v4.4.1)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Log in to GHCR (docker/login-action v4.8.0)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push linux/amd64 and linux/arm64 (docker/build-push-action v7.4.0)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        id: build
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+            ${{ env.IMAGE }}:${{ needs.version.outputs.channel }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=idunio-vault
+      - name: Install cosign (sigstore/cosign-installer v4.1.4)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the image digest
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+
+  binaries:
+    name: Binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: [checks, version]
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Go (actions/setup-go v7.1.0)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Build the static binaries
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "dist/idunio-vault-${VERSION}-linux-${arch}" ./cmd/idunio-vault
+          done
+      - name: Write the SHA-256 checksums
+        working-directory: dist
+        run: sha256sum idunio-vault-*-linux-* > checksums.txt
+      - name: Install cosign (sigstore/cosign-installer v4.1.4)
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the checksums
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle checksums.txt.bundle.pem checksums.txt > checksums.txt.sig
+      - name: Upload the binaries (actions/upload-artifact v7.0.2)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: idunio-vault-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [version, image, binaries]
+    if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the full history (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Download the binaries (actions/download-artifact v8.0.2)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: idunio-vault-binaries
+          path: dist
+      - name: Write the release notes
+        env:
+          DIGEST: ${{ needs.image.outputs.digest }}
+          TAG: v${{ needs.version.outputs.version }}
+          PREVIOUS: ${{ needs.version.outputs.previous }}
+        run: |
+          identity="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}"
+          tick="$(printf '\140')"
+          archs="${tick}linux/amd64${tick} and ${tick}linux/arm64${tick}"
+          file="${tick}checksums.txt${tick}"
+          image_ref="${IMAGE}@${DIGEST}"
+          if [ -n "${PREVIOUS}" ]; then
+            range="${PREVIOUS}..${TAG}"
+            compare="https://github.com/${GITHUB_REPOSITORY}/compare/${PREVIOUS}...${TAG}"
+          else
+            range="${TAG}"
+            compare=""
+          fi
+          bash .github/scripts/release-notes.sh "${range}" > changes.md
+          {
+            if [ -s changes.md ]; then
+              cat changes.md
+            fi
+            if [ -n "${compare}" ]; then
+              printf -- '- Full changelog: %s\n' "${compare}"
+            fi
+            printf '\n## Image\n\n'
+            printf '%s, digest %s.\n\n' "${IMAGE}:${TAG}" "${DIGEST}"
+            printf 'Built for %s. Pin the digest, not the tag.\n\n' "${archs}"
+            printf '## Verify the image\n\n'
+            printf 'The signature, the SBOM and the build provenance are attached to this digest.\n\n'
+            printf '%s\n' '```sh'
+            printf '%s\n' \
+              "cosign verify \\" \
+              "  --certificate-oidc-issuer ${OIDC_ISSUER} \\" \
+              "  --certificate-identity ${identity} \\" \
+              "  ${image_ref}" \
+              '' \
+              "cosign download sbom ${image_ref}" \
+              "cosign download attestation ${image_ref}" \
+              '```' \
+              ''
+            printf '## Binaries\n\n'
+            printf 'Static binaries for %s. %s is signed by the same identity.\n\n' "${archs}" "${file}"
+            printf '%s\n' '```sh'
+            printf '%s\n' \
+              'sha256sum -c checksums.txt --ignore-missing' \
+              '' \
+              "cosign verify-blob \\" \
+              "  --bundle checksums.txt.bundle.pem \\" \
+              "  --signature checksums.txt.sig \\" \
+              "  --certificate-oidc-issuer ${OIDC_ISSUER} \\" \
+              "  --certificate-identity ${identity} \\" \
+              '  checksums.txt' \
+              '```'
+          } > notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          gh release create "${TAG}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --notes-file notes.md \
+            dist/idunio-vault-*-linux-* dist/checksums.txt dist/checksums.txt.sig dist/checksums.txt.bundle.pem
