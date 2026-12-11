@@ -46,8 +46,10 @@ const (
 	BackupSchemeGCS = "gs"
 
 	allTenantsWildcard = "*"
-	readOnlySuffix     = ":read"
+	readScopeSuffix    = ":read"
+	writeScopeSuffix   = ":write"
 	tenantSeparator    = "|"
+	clientKeyEntryForm = "id=<public key line>@<tenant1|tenant2 or *>[:write]"
 )
 
 var (
@@ -314,7 +316,7 @@ func ReadClientPublicKeysFile(path string, readFile func(string) ([]byte, error)
 
 func ParseClientPublicKeys(raw string) ([]clientauth.ClientKey, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("%s or %s is required: a semicolon-separated list of id=<public key line>@<tenant1|tenant2 or *>[:read] entries", EnvClientPublicKeys, EnvClientPublicKeysFile)
+		return nil, fmt.Errorf("%s or %s is required: a semicolon-separated list of %s entries; entries are read-only unless they end in :write", EnvClientPublicKeys, EnvClientPublicKeysFile, clientKeyEntryForm)
 	}
 	var problems []error
 	var clientKeys []clientauth.ClientKey
@@ -330,7 +332,7 @@ func ParseClientPublicKeys(raw string) ([]clientauth.ClientKey, error) {
 		id = strings.TrimSpace(id)
 		separator := strings.LastIndex(rest, "@")
 		if !found || separator < 0 {
-			problems = append(problems, fmt.Errorf("client public key entry %d is not in the form id=<public key line>@<tenants>[:read]", position))
+			problems = append(problems, fmt.Errorf("client public key entry %d is not in the form %s", position, clientKeyEntryForm))
 			continue
 		}
 		if !identifierPattern.MatchString(id) {
@@ -371,9 +373,15 @@ func ParseClientPublicKeys(raw string) ([]clientauth.ClientKey, error) {
 func parseAccessScope(raw string) (clientauth.AccessScope, error) {
 	scope := clientauth.AccessScope{}
 	raw = strings.TrimSpace(raw)
-	if strings.HasSuffix(raw, readOnlySuffix) {
-		scope.ReadOnly = true
-		raw = strings.TrimSuffix(raw, readOnlySuffix)
+	switch {
+	case strings.HasSuffix(raw, writeScopeSuffix):
+		scope.CanWrite = true
+		raw = strings.TrimSuffix(raw, writeScopeSuffix)
+	case strings.HasSuffix(raw, readScopeSuffix):
+		raw = strings.TrimSuffix(raw, readScopeSuffix)
+	}
+	if strings.Contains(raw, ":") {
+		return clientauth.AccessScope{}, errors.New("the only scope suffixes are :write (create keys) and :read (the default, read-only)")
 	}
 	if raw == allTenantsWildcard {
 		scope.AllTenants = true

@@ -52,7 +52,7 @@ func files(contents map[string]string) func(string) ([]byte, error) {
 func validEnvironment() map[string]string {
 	return map[string]string{
 		EnvMasterKeys:       "current:" + fakeCurrentMasterKey + ",previous:" + fakePreviousMasterKey,
-		EnvClientPublicKeys: "app=" + appPublicKeyLine + "@*; reporting=" + reportingPublicKeyLine + "@acme|globex:read",
+		EnvClientPublicKeys: "app=" + appPublicKeyLine + "@*:write; reporting=" + reportingPublicKeyLine + "@acme|globex",
 		EnvBackupURL:        "s3://vault-backups/production/",
 		EnvTLSCertFile:      "/tls/tls.crt",
 		EnvTLSKeyFile:       "/tls/tls.key",
@@ -86,12 +86,42 @@ func TestLoadAppliesDefaultsAndParsesEntries(t *testing.T) {
 	if cfg.Backup != (BackupLocation{Scheme: BackupSchemeS3, Bucket: "vault-backups", Prefix: "production"}) {
 		t.Fatalf("backup location parsed wrong: %+v", cfg.Backup)
 	}
-	if scope := cfg.ClientKeys[0].Scope; !scope.AllTenants || scope.ReadOnly {
+	if scope := cfg.ClientKeys[0].Scope; !scope.AllTenants || !scope.CanWrite {
 		t.Fatalf("app scope parsed wrong: %+v", scope)
 	}
 	reporting := cfg.ClientKeys[1].Scope
-	if reporting.AllTenants || !reporting.ReadOnly || !reporting.AllowsTenant("acme") || !reporting.AllowsTenant("globex") || reporting.AllowsTenant("initech") {
+	if reporting.AllTenants || reporting.CanWrite || !reporting.AllowsTenant("acme") || !reporting.AllowsTenant("globex") || reporting.AllowsTenant("initech") {
 		t.Fatalf("reporting scope parsed wrong: %+v", reporting)
+	}
+}
+
+func TestClientKeyScopesAreReadOnlyUnlessMarkedWrite(t *testing.T) {
+	cases := map[string]struct {
+		scope      string
+		allTenants bool
+		canWrite   bool
+	}{
+		"no suffix is read-only":       {"*", true, false},
+		"explicit read is read-only":   {"acme:read", false, false},
+		"write suffix allows creation": {"acme|globex:write", false, true},
+		"wildcard with write":          {"*:write", true, true},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			clientKeys, err := ParseClientPublicKeys("app=" + appPublicKeyLine + "@" + testCase.scope)
+			if err != nil {
+				t.Fatalf("ParseClientPublicKeys: %v", err)
+			}
+			scope := clientKeys[0].Scope
+			if scope.AllTenants != testCase.allTenants || scope.CanWrite != testCase.canWrite {
+				t.Fatalf("scope %q parsed as %+v", testCase.scope, scope)
+			}
+		})
+	}
+	for _, invalid := range []string{"acme:admin", "acme:write:read", "*:Write"} {
+		if _, err := ParseClientPublicKeys("app=" + appPublicKeyLine + "@" + invalid); err == nil {
+			t.Fatalf("accepted the scope %q", invalid)
+		}
 	}
 }
 
@@ -217,7 +247,7 @@ func TestLoadRejectsInvalidValuesWithoutEchoingSecrets(t *testing.T) {
 		},
 		"client key without scope": {
 			values:         map[string]string{EnvClientPublicKeys: "app=" + appPublicKeyLine},
-			expectedReason: "is not in the form id=<public key line>@<tenants>[:read]",
+			expectedReason: "is not in the form id=<public key line>@<tenant1|tenant2 or *>[:write]",
 		},
 		"client key with malformed line": {
 			values:         map[string]string{EnvClientPublicKeys: "app=ed25519:abc.x25519:def@*"},

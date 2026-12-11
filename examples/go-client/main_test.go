@@ -21,7 +21,7 @@ func TestExampleClientFollowsTheVaultContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKeys: %v", err)
 	}
-	clientKeys, err := config.ParseClientPublicKeys("example=" + publicLine + "@*")
+	clientKeys, err := config.ParseClientPublicKeys("example=" + publicLine + "@*:write")
 	if err != nil {
 		t.Fatalf("the example public line is not accepted by the vault: %v", err)
 	}

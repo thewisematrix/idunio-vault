@@ -195,7 +195,7 @@ func TestGetDataKeyDoesNotRevealKeysOfOtherTenants(t *testing.T) {
 func TestClientKeyScopesLimitTenantsAndCreation(t *testing.T) {
 	tv := newTestVault(t)
 	tv.addClient("acme-only", "acme")
-	tv.addClient("reader", "*:read")
+	tv.addClient("reader", "*")
 	tv.start()
 	acme := tv.getOrCreateActive("acme", http.StatusCreated)
 

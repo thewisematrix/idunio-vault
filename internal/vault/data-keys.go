@@ -171,7 +171,7 @@ func (s *Service) GetOrCreateActiveDataKey(ctx context.Context, caller Caller, t
 	if dataKey, found, err := s.revealActiveDataKey(ctx, caller, tenant); found || err != nil {
 		return dataKey, false, err
 	}
-	if caller.Scope.ReadOnly {
+	if !caller.Scope.CanWrite {
 		if err := s.appendAccessLog(ctx, caller, ActionGetOrCreateActiveDataKey, OutcomeReadOnlyClient, tenant, ""); err != nil {
 			return DataKey{}, false, err
 		}
@@ -208,7 +208,7 @@ func (s *Service) CreateDataKey(ctx context.Context, caller Caller, tenant strin
 	if err := s.authorizeTenant(ctx, caller, ActionCreateDataKey, tenant, ""); err != nil {
 		return DataKey{}, err
 	}
-	if caller.Scope.ReadOnly {
+	if !caller.Scope.CanWrite {
 		if err := s.appendAccessLog(ctx, caller, ActionCreateDataKey, OutcomeReadOnlyClient, tenant, ""); err != nil {
 			return DataKey{}, err
 		}

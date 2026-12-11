@@ -138,8 +138,8 @@ func newTestVault(t *testing.T) *testVault {
 		leaseOptions:       backup.LeaseOptions{TTL: 3 * time.Second, RenewInterval: 100 * time.Millisecond, RetryInterval: 50 * time.Millisecond},
 		fatalErrors:        make(chan error, 1),
 	}
-	tv.addClient("app", "*")
-	tv.addClient("other", "*")
+	tv.addClient("app", "*:write")
+	tv.addClient("other", "*:write")
 	t.Cleanup(func() {
 		tv.stop()
 		tv.assertNoSecretsInLogs()

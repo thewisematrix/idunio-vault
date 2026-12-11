@@ -28,7 +28,7 @@ var (
 type AccessScope struct {
 	AllTenants bool
 	Tenants    []string
-	ReadOnly   bool
+	CanWrite   bool
 }
 
 func (s AccessScope) AllowsTenant(tenant string) bool {
