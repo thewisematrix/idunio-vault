@@ -31,7 +31,6 @@ variable "ami_id" {
 variable "instance_type" {
   description = "EC2 instance type. It must match the architecture of ami_id (arm64 for Amazon Linux 2023)."
   type        = string
-  default     = "t4g.small"
 }
 
 variable "create_vpc" {
@@ -175,15 +174,13 @@ variable "object_lock_retention_days" {
 }
 
 variable "data_disk_size_gb" {
-  description = "Size of the encrypted EBS volume mounted on /data. Set 0 to keep the database on the root volume."
+  description = "Size in GB of the encrypted EBS volume mounted on /data. Set 0 to keep the database on the root volume."
   type        = number
-  default     = 20
 }
 
 variable "root_volume_size_gb" {
-  description = "Size of the encrypted root EBS volume."
+  description = "Size in GB of the encrypted root EBS volume."
   type        = number
-  default     = 20
 }
 
 variable "rate_limit_per_second" {

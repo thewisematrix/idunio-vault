@@ -147,7 +147,7 @@ public keys and limits only, never the master key.
 | `backup_bucket_name` | required | globally unique bucket name |
 | `master_keys_secret_arn` | required | ARN of the secret holding `VAULT_MASTER_KEYS` |
 | `client_public_keys` | required | value of `VAULT_CLIENT_PUBLIC_KEYS`, public keys only |
-| `instance_type` | `t4g.small` | EC2 instance type (arm64 AMI) |
+| `instance_type` | required | EC2 instance type (arm64 AMI) |
 | `enable_session_manager` | `false` | attach `AmazonSSMManagedInstanceCore` |
 | `tls_certificate_secret_arn`, `tls_private_key_secret_arn` | none | PEM certificate chain and private key as secret strings; when unset, the certificate is generated on the instance |
 | `tls_subject_alternative_names` | `[]` | extra names of the generated certificate |
@@ -156,8 +156,8 @@ public keys and limits only, never the master key.
 | `backup_kms_key_arn` | none | KMS key of the bucket (SSE-KMS); the role gets `kms:Decrypt` and `kms:GenerateDataKey` on it |
 | `noncurrent_version_expiration_days` | `30` | days a non-current object version is kept |
 | `object_lock_retention_days` | `0` | Object Lock governance retention; `0` turns it off; can only be set when the bucket is created |
-| `data_disk_size_gb` | `20` | encrypted volume on `/data`; `0` keeps the database on the root volume |
-| `root_volume_size_gb` | `20` | root volume size |
+| `data_disk_size_gb` | required | encrypted volume on `/data`; `0` keeps the database on the root volume |
+| `root_volume_size_gb` | required | root volume size |
 | `rate_limit_per_second` | `50` | `VAULT_RATE_LIMIT_PER_SECOND` |
 | `access_log_retention_days` | `400` | `VAULT_ACCESS_LOG_RETENTION_DAYS` |
 | `backup_request_timeout` | `10s` | `VAULT_BACKUP_REQUEST_TIMEOUT` |

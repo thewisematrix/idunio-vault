@@ -149,7 +149,7 @@ public keys and limits only, never the master key.
 | `bucket_location` | required | bucket location |
 | `master_keys_secret_name` | required | name of the secret holding `VAULT_MASTER_KEYS` |
 | `client_public_keys` | required | value of `VAULT_CLIENT_PUBLIC_KEYS`, public keys only |
-| `machine_type` | `e2-small` | machine type |
+| `machine_type` | required | machine type |
 | `allow_iap_ssh` | `false` | SSH through Identity-Aware Proxy and OS Login |
 | `tls_certificate_secret_name`, `tls_private_key_secret_name` | none | PEM certificate chain and private key; when unset, the certificate is generated on the instance |
 | `tls_subject_alternative_names` | `[]` | extra names of the generated certificate |
@@ -157,8 +157,8 @@ public keys and limits only, never the master key.
 | `backup_kms_key` | none | Cloud KMS key for the bucket |
 | `noncurrent_version_expiration_days` | `30` | days an archived generation is kept |
 | `soft_delete_retention_days` | `90` | days a deleted object or generation stays recoverable |
-| `data_disk_size_gb` | `20` | persistent disk on `/data`; `0` keeps the database on the boot disk |
-| `boot_disk_size_gb` | `20` | boot disk size |
+| `data_disk_size_gb` | required | persistent disk on `/data`; `0` keeps the database on the boot disk |
+| `boot_disk_size_gb` | required | boot disk size |
 | `rate_limit_per_second` | `50` | `VAULT_RATE_LIMIT_PER_SECOND` |
 | `access_log_retention_days` | `400` | `VAULT_ACCESS_LOG_RETENTION_DAYS` |
 | `backup_request_timeout` | `10s` | `VAULT_BACKUP_REQUEST_TIMEOUT` |

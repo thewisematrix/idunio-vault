@@ -5,6 +5,10 @@ availability_zone = "<availability zone>"
 image  = "ghcr.io/thewisematrix/idunio-vault@sha256:<64 hexadecimal characters of the release digest>"
 ami_id = "ami-<ID of one Amazon Linux 2023 arm64 AMI>"
 
+instance_type       = "<EC2 instance type>"
+data_disk_size_gb   = <size in GB of the data volume, 0 to keep the database on the root volume>
+root_volume_size_gb = <size in GB of the root volume>
+
 create_vpc         = <true to create a VPC, false to use the default VPC of the region>
 vpc_cidr           = "<CIDR block of the created VPC>"
 private_subnet_cidr = "<CIDR block of the created private subnet>"

@@ -47,7 +47,6 @@ variable "machine_image_project" {
 variable "machine_type" {
   description = "Machine type of the Compute Engine instance."
   type        = string
-  default     = "e2-small"
 }
 
 variable "network_cidr" {
@@ -169,15 +168,13 @@ variable "soft_delete_retention_days" {
 }
 
 variable "data_disk_size_gb" {
-  description = "Size of the persistent disk mounted on /data. Set 0 to keep the database on the boot disk."
+  description = "Size in GB of the persistent disk mounted on /data. Set 0 to keep the database on the boot disk."
   type        = number
-  default     = 20
 }
 
 variable "boot_disk_size_gb" {
-  description = "Size of the boot disk."
+  description = "Size in GB of the boot disk."
   type        = number
-  default     = 20
 }
 
 variable "rate_limit_per_second" {
