@@ -40,7 +40,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: vault
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "idunio-vault.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - serve
@@ -56,15 +56,13 @@ spec:
               containerPort: 8080
               protocol: TCP
           securityContext:
-            {{- include "idunio-vault.containerSecurityContext" . | nindent 12 }}
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           volumeMounts:
+            {{- include "idunio-vault.volumeMounts" . | nindent 12 }}
             - name: data
               mountPath: {{ .Values.vault.dataDir }}
-            {{- if .Values.tls.enabled }}
-            - name: tls
-              mountPath: /etc/idunio-vault/tls
-              readOnly: true
-            {{- end }}
+          startupProbe:
+            {{- toYaml .Values.startupProbe | nindent 12 }}
           livenessProbe:
             {{- toYaml .Values.livenessProbe | nindent 12 }}
           readinessProbe:
@@ -84,11 +82,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:
-        {{- if .Values.tls.enabled }}
-        - name: tls
-          secret:
-            secretName: {{ .Values.tls.existingSecretName }}
-        {{- end }}
+        {{- include "idunio-vault.volumes" . | nindent 8 }}
   volumeClaimTemplates:
     - metadata:
         name: data

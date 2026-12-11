@@ -44,21 +44,27 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
 {{- printf "%s-data-0" (include "idunio-vault.fullname" .) }}
 {{- end }}
 
+{{- define "idunio-vault.image" -}}
+{{- if .Values.image.digest }}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
+{{- else }}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default "latest") }}
+{{- end }}
+{{- end }}
+
+{{- define "idunio-vault.tlsEnabled" -}}
+{{- and .Values.tls.enabled (or .Values.tls.existingSecretName .Values.tls.certManager.enabled) }}
+{{- end }}
+
 {{- define "idunio-vault.environment" -}}
 - name: VAULT_LISTEN_ADDR
   value: {{ .Values.vault.listenAddr | quote }}
 - name: VAULT_DATA_DIR
   value: {{ .Values.vault.dataDir | quote }}
-- name: VAULT_MASTER_KEYS
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.existingSecret.name }}
-      key: {{ .Values.existingSecret.masterKeysKey }}
-- name: VAULT_ACCESS_TOKENS
-  valueFrom:
-    secretKeyRef:
-      name: {{ .Values.existingSecret.name }}
-      key: {{ .Values.existingSecret.accessTokensKey }}
+- name: VAULT_MASTER_KEYS_FILE
+  value: /etc/idunio-vault/secrets/master-keys
+- name: VAULT_ACCESS_TOKENS_FILE
+  value: /etc/idunio-vault/secrets/access-tokens
 - name: VAULT_BACKUP_URL
   value: {{ .Values.backup.url | quote }}
 {{- if .Values.backup.endpoint }}
@@ -69,7 +75,21 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
 - name: VAULT_BACKUP_REGION
   value: {{ .Values.backup.region | quote }}
 {{- end }}
-{{- if .Values.tls.enabled }}
+{{- if .Values.accessTokenScopes }}
+- name: VAULT_ACCESS_TOKEN_SCOPES
+  value: {{ .Values.accessTokenScopes | quote }}
+{{- end }}
+- name: VAULT_RATE_LIMIT_PER_SECOND
+  value: {{ .Values.rateLimitPerSecond | quote }}
+- name: VAULT_ACCESS_LOG_RETENTION_DAYS
+  value: {{ .Values.accessLogRetentionDays | quote }}
+- name: VAULT_BACKUP_REQUEST_TIMEOUT
+  value: {{ .Values.backupRequestTimeout | quote }}
+{{- if .Values.vault.allowPlaintextHttp }}
+- name: VAULT_ALLOW_PLAINTEXT_HTTP
+  value: "true"
+{{- end }}
+{{- if include "idunio-vault.tlsEnabled" . }}
 - name: VAULT_TLS_CERT_FILE
   value: /etc/idunio-vault/tls/tls.crt
 - name: VAULT_TLS_KEY_FILE
@@ -77,6 +97,37 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
 {{- end }}
 {{- end }}
 
-{{- define "idunio-vault.containerSecurityContext" -}}
-{{- toYaml .Values.containerSecurityContext }}
+{{- define "idunio-vault.volumes" -}}
+- name: tmp
+  emptyDir:
+    medium: Memory
+    sizeLimit: {{ .Values.tmpVolume.sizeLimit }}
+- name: secrets
+  secret:
+    secretName: {{ .Values.existingSecret.name }}
+    defaultMode: 0440
+    items:
+      - key: {{ .Values.existingSecret.masterKeysKey }}
+        path: master-keys
+      - key: {{ .Values.existingSecret.accessTokensKey }}
+        path: access-tokens
+{{- if include "idunio-vault.tlsEnabled" . }}
+- name: tls
+  secret:
+    secretName: {{ .Values.tls.existingSecretName }}
+    defaultMode: 0440
+{{- end }}
+{{- end }}
+
+{{- define "idunio-vault.volumeMounts" -}}
+- name: tmp
+  mountPath: /tmp
+- name: secrets
+  mountPath: /etc/idunio-vault/secrets
+  readOnly: true
+{{- if include "idunio-vault.tlsEnabled" . }}
+- name: tls
+  mountPath: /etc/idunio-vault/tls
+  readOnly: true
+{{- end }}
 {{- end }}

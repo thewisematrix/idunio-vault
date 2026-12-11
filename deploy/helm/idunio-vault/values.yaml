@@ -1,6 +1,8 @@
 image:
   repository: ghcr.io/thewisematrix/idunio-vault
-  tag: latest
+  digest: ""
+  tag: ""
+  allowTagWithoutDigest: false
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -17,9 +19,16 @@ existingSecret:
   masterKeysKey: VAULT_MASTER_KEYS
   accessTokensKey: VAULT_ACCESS_TOKENS
 
+accessTokenScopes: ""
+
 vault:
   listenAddr: ":8080"
   dataDir: /data
+  allowPlaintextHttp: false
+
+rateLimitPerSecond: 50
+accessLogRetentionDays: 400
+backupRequestTimeout: 10s
 
 backup:
   url: ""
@@ -30,10 +39,19 @@ backupCredentials:
   existingSecretName: ""
 
 tls:
-  enabled: false
+  enabled: true
   existingSecretName: ""
   certificateKey: tls.crt
   privateKeyKey: tls.key
+  certManager:
+    enabled: false
+    issuerRef:
+      group: cert-manager.io
+      kind: ClusterIssuer
+      name: ""
+    dnsNames: []
+    duration: 2160h
+    renewBefore: 720h
 
 persistence:
   storageClass: ""
@@ -70,11 +88,18 @@ containerSecurityContext:
     drop:
       - ALL
 
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: http
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 60
+
 livenessProbe:
   httpGet:
     path: /healthz
     port: http
-  initialDelaySeconds: 5
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 3
@@ -83,7 +108,6 @@ readinessProbe:
   httpGet:
     path: /readyz
     port: http
-  initialDelaySeconds: 5
   periodSeconds: 10
   timeoutSeconds: 3
   failureThreshold: 6
@@ -91,16 +115,23 @@ readinessProbe:
 resources:
   requests:
     cpu: 50m
-    memory: 64Mi
+    memory: 128Mi
   limits:
     cpu: 500m
-    memory: 256Mi
+    memory: 512Mi
+
+tmpVolume:
+  sizeLimit: 16Mi
 
 networkPolicy:
   enabled: true
   allowNamespaces: []
   allowWorkloads: []
   allowCidrs: []
+  egress:
+    enabled: true
+    allowDns: true
+    allowedCidrs: []
 
 nodeSelector: {}
 tolerations: []
@@ -110,4 +141,5 @@ terminationGracePeriodSeconds: 30
 
 rewrapMasterKey:
   enabled: false
+  statefulSetStopped: false
   ttlSecondsAfterFinished: 3600

@@ -3,15 +3,17 @@
   "title": "idunio-vault values",
   "type": "object",
   "additionalProperties": false,
-  "required": ["existingSecret", "backup"],
+  "required": ["existingSecret", "backup", "tls"],
   "properties": {
     "image": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["repository"],
+      "required": ["repository", "digest", "allowTagWithoutDigest"],
       "properties": {
         "repository": { "type": "string", "minLength": 1 },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
         "tag": { "type": "string" },
+        "allowTagWithoutDigest": { "type": "boolean" },
         "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
       }
     },
@@ -37,15 +39,23 @@
         "accessTokensKey": { "type": "string", "minLength": 1 }
       }
     },
+    "accessTokenScopes": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.|*=:;-]*$"
+    },
     "vault": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["listenAddr", "dataDir"],
+      "required": ["listenAddr", "dataDir", "allowPlaintextHttp"],
       "properties": {
         "listenAddr": { "type": "string", "minLength": 1 },
-        "dataDir": { "type": "string", "minLength": 1 }
+        "dataDir": { "type": "string", "minLength": 1 },
+        "allowPlaintextHttp": { "type": "boolean" }
       }
     },
+    "rateLimitPerSecond": { "type": "integer", "minimum": 1 },
+    "accessLogRetentionDays": { "type": "integer", "minimum": 1 },
+    "backupRequestTimeout": { "type": "string", "pattern": "^[0-9]+(ns|us|ms|s|m|h)$" },
     "backup": {
       "type": "object",
       "additionalProperties": false,
@@ -65,12 +75,33 @@
     "tls": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "certManager"],
       "properties": {
         "enabled": { "type": "boolean" },
         "existingSecretName": { "type": "string" },
         "certificateKey": { "type": "string" },
-        "privateKeyKey": { "type": "string" }
+        "privateKeyKey": { "type": "string" },
+        "certManager": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "issuerRef", "dnsNames"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "issuerRef": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["group", "kind", "name"],
+              "properties": {
+                "group": { "type": "string", "minLength": 1 },
+                "kind": { "type": "string", "enum": ["Issuer", "ClusterIssuer"] },
+                "name": { "type": "string", "minLength": 1 }
+              }
+            },
+            "dnsNames": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "duration": { "type": "string" },
+            "renewBefore": { "type": "string" }
+          }
+        }
       }
     },
     "persistence": {
@@ -88,7 +119,7 @@
       "additionalProperties": false,
       "required": ["type", "port"],
       "properties": {
-        "type": { "type": "string", "enum": ["ClusterIP", "NodePort"] },
+        "type": { "const": "ClusterIP" },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
       }
@@ -107,6 +138,25 @@
     "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
     "podSecurityContext": { "type": "object" },
     "containerSecurityContext": { "type": "object" },
+    "startupProbe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["httpGet"],
+      "properties": {
+        "httpGet": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "port"],
+          "properties": {
+            "path": { "const": "/healthz" },
+            "port": { "type": "string" }
+          }
+        },
+        "periodSeconds": { "type": "integer", "minimum": 1 },
+        "timeoutSeconds": { "type": "integer", "minimum": 1 },
+        "failureThreshold": { "type": "integer", "minimum": 1 }
+      }
+    },
     "livenessProbe": {
       "type": "object",
       "additionalProperties": false,
@@ -121,7 +171,6 @@
             "port": { "type": "string" }
           }
         },
-        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
         "periodSeconds": { "type": "integer", "minimum": 1 },
         "timeoutSeconds": { "type": "integer", "minimum": 1 },
         "failureThreshold": { "type": "integer", "minimum": 1 }
@@ -141,17 +190,22 @@
             "port": { "type": "string" }
           }
         },
-        "initialDelaySeconds": { "type": "integer", "minimum": 0 },
         "periodSeconds": { "type": "integer", "minimum": 1 },
         "timeoutSeconds": { "type": "integer", "minimum": 1 },
         "failureThreshold": { "type": "integer", "minimum": 1 }
       }
     },
     "resources": { "type": "object" },
+    "tmpVolume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sizeLimit"],
+      "properties": { "sizeLimit": { "type": "string", "minLength": 1 } }
+    },
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "egress"],
       "properties": {
         "enabled": { "type": "boolean" },
         "allowNamespaces": { "type": "array", "items": { "type": "string" } },
@@ -178,6 +232,27 @@
               "except": { "type": "array", "items": { "type": "string" } }
             }
           }
+        },
+        "egress": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "allowDns", "allowedCidrs"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "allowDns": { "type": "boolean" },
+            "allowedCidrs": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["cidr"],
+                "properties": {
+                  "cidr": { "type": "string" },
+                  "except": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -189,9 +264,10 @@
     "rewrapMasterKey": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "statefulSetStopped"],
       "properties": {
         "enabled": { "type": "boolean" },
+        "statefulSetStopped": { "type": "boolean" },
         "ttlSecondsAfterFinished": { "type": "integer", "minimum": 0 }
       }
     }

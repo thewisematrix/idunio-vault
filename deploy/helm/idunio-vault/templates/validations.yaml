@@ -1,0 +1,24 @@
+{{- if and (not .Values.image.digest) (not .Values.image.allowTagWithoutDigest) }}
+{{- fail "image.digest is required: set it to sha256:<digest> of the release you verified. image.allowTagWithoutDigest exists for a throwaway cluster only." }}
+{{- end }}
+{{- if and .Values.vault.allowPlaintextHttp .Values.tls.enabled }}
+{{- fail "vault.allowPlaintextHttp is only for a vault behind a proxy or service mesh that terminates TLS: it does nothing while tls.enabled is true." }}
+{{- end }}
+{{- if and (not .Values.tls.enabled) (not .Values.vault.allowPlaintextHttp) }}
+{{- fail "the vault refuses to start without TLS. Set tls.enabled with a TLS Secret (or cert-manager), or set vault.allowPlaintextHttp only when a proxy or service mesh terminates TLS in front of it." }}
+{{- end }}
+{{- if and .Values.tls.enabled .Values.tls.certManager.enabled (not .Values.tls.certManager.issuerRef.name) }}
+{{- fail "tls.certManager.issuerRef.name is required when tls.certManager.enabled is true." }}
+{{- end }}
+{{- if and .Values.tls.enabled (not .Values.tls.certManager.enabled) (not .Values.tls.existingSecretName) }}
+{{- fail "tls.existingSecretName is required when tls.enabled is true and cert-manager is not used." }}
+{{- end }}
+{{- if and .Values.tls.certManager.enabled (not .Values.tls.enabled) }}
+{{- fail "tls.certManager.enabled requires tls.enabled." }}
+{{- end }}
+{{- if and .Values.backup.endpoint (not (hasPrefix "https://" .Values.backup.endpoint)) (not .Values.vault.allowPlaintextHttp) }}
+{{- fail "backup.endpoint must start with https://. A plain http:// endpoint is accepted only together with vault.allowPlaintextHttp, for a bucket reachable inside the same trusted network." }}
+{{- end }}
+{{- if and .Values.rewrapMasterKey.enabled (not .Values.rewrapMasterKey.statefulSetStopped) }}
+{{- fail "the rewrap Job mounts the same volume as the StatefulSet: scale the StatefulSet to 0 first, then set rewrapMasterKey.statefulSetStopped to true." }}
+{{- end }}
