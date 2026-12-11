@@ -1,0 +1,37 @@
+image:
+  tag: latest
+
+existingSecret:
+  name: idunio-vault
+  masterKeysKey: VAULT_MASTER_KEYS
+  accessTokensKey: VAULT_ACCESS_TOKENS
+
+backup:
+  url: s3://idunio-vault-staging/idunio-vault
+  endpoint: http://minio.minio.svc.cluster.local:9000
+  region: us-east-1
+
+backupCredentials:
+  existingSecretName: idunio-vault-backup-credentials
+
+persistence:
+  storageClass: local-path
+  size: 5Gi
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 48Mi
+  limits:
+    cpu: 250m
+    memory: 128Mi
+
+networkPolicy:
+  enabled: true
+  allowNamespaces:
+    - idunio
+  allowWorkloads: []
+  allowCidrs: []
+
+rewrapMasterKey:
+  enabled: false

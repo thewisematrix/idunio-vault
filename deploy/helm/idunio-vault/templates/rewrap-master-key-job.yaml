@@ -1,0 +1,63 @@
+{{- if .Values.rewrapMasterKey.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "idunio-vault.fullname" . }}-rewrap-master-key
+  labels:
+    {{- include "idunio-vault.labels" . | nindent 4 }}
+    app.kubernetes.io/component: rewrap-master-key
+spec:
+  ttlSecondsAfterFinished: {{ .Values.rewrapMasterKey.ttlSecondsAfterFinished }}
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ include "idunio-vault.name" . }}
+        app.kubernetes.io/component: rewrap-master-key
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "idunio-vault.serviceAccountName" . }}
+      restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: vault
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /idunio-vault
+          args:
+            - rewrap-master-key
+          {{- with .Values.backupCredentials.existingSecretName }}
+          envFrom:
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          env:
+            {{- include "idunio-vault.environment" . | nindent 12 }}
+          securityContext:
+            {{- include "idunio-vault.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.vault.dataDir }}
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/idunio-vault/tls
+              readOnly: true
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "idunio-vault.dataVolumeClaimName" . }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecretName }}
+        {{- end }}
+{{- end }}

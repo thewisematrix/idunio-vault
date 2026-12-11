@@ -1,0 +1,5 @@
+.LICENSE
+.git
+.gitignore
+*.md
+values-staging.yaml

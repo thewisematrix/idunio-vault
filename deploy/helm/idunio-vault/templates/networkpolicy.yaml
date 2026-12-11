@@ -1,0 +1,36 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $sources := list }}
+{{- range .Values.networkPolicy.allowNamespaces }}
+{{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .))) }}
+{{- end }}
+{{- range .Values.networkPolicy.allowWorkloads }}
+{{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" .podSelector) }}
+{{- end }}
+{{- range .Values.networkPolicy.allowCidrs }}
+{{- $block := dict "cidr" .cidr }}
+{{- with .except }}
+{{- $block = set $block "except" . }}
+{{- end }}
+{{- $sources = append $sources (dict "ipBlock" $block) }}
+{{- end }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "idunio-vault.fullname" . }}
+  labels:
+    {{- include "idunio-vault.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "idunio-vault.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  {{- if $sources }}
+  ingress:
+    - from:
+        {{- toYaml $sources | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- end }}
+{{- end }}
