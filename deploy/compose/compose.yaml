@@ -1,0 +1,17 @@
+name: idunio-vault
+
+services:
+  vault:
+    image: ghcr.io/thewisematrix/idunio-vault:latest
+    container_name: idunio-vault
+    command: ["serve"]
+    env_file:
+      - .env
+    ports:
+      - "8080:8080"
+    volumes:
+      - vault-data:/data
+    restart: unless-stopped
+
+volumes:
+  vault-data:
