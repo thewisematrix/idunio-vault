@@ -17,6 +17,7 @@ Environment="VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=${tls_subject_alternative_names
 Environment="VAULT_BACKUP_URL=${backup_url}"
 Environment="VAULT_RATE_LIMIT_PER_SECOND=${rate_limit_per_second}"
 Environment="VAULT_ACCESS_LOG_RETENTION_DAYS=${access_log_retention_days}"
+Environment="VAULT_ACCESS_LOG_ANCHOR_INTERVAL=${access_log_anchor_interval}"
 Environment="VAULT_BACKUP_REQUEST_TIMEOUT=${backup_request_timeout}"
 ExecStartPre=/usr/local/bin/idunio-vault-fetch-secrets
 %{ if data_disk_attached }

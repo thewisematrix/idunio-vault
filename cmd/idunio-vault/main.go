@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thewisematrix/idunio-vault/internal/admincli"
 	"github.com/thewisematrix/idunio-vault/internal/app"
 	"github.com/thewisematrix/idunio-vault/internal/backup"
 	"github.com/thewisematrix/idunio-vault/internal/clientauth"
@@ -24,13 +25,14 @@ import (
 
 const (
 	shutdownTimeout = 60 * time.Second
-	usage           = `idunio-vault: key service that creates data keys, keeps them wrapped by a master key and hands them, sealed, to signed clients.
+	usage           = `idunio-vault: key service that keeps index, encryption and quarantine keys per tenant, wrapped by a master key, and hands them, sealed, to signed clients.
 
 Usage:
   idunio-vault serve                 Start the HTTPS API (restores the database from the bucket when the file is missing).
-  idunio-vault rewrap-master-key     Rewrap every data key with the current master key; needs the serve process stopped.
-  idunio-vault verify-access-log     Check the integrity chain of the whole access log (read-only).
-  idunio-vault generate-client-key   Print a new client key pair for tests; the private line goes to stdout only.
+  idunio-vault rewrap-master-key     Rewrap every tenant key with the current master key; needs the serve process stopped.
+  idunio-vault verify-access-log     Check the integrity chain of the whole access log and the newest anchor in the bucket (read-only).
+  idunio-vault generate-client-key   Print a new client key pair; the private line goes to stdout only.
+  idunio-vault admin <command>       Provision tenants and rotate their keys through the API with a :write client key; run "idunio-vault admin help".
 
 Configuration comes from the environment; see the README for every variable.
 `
@@ -43,12 +45,15 @@ func main() {
 }
 
 func run(arguments []string, output, errorOutput io.Writer, logger *slog.Logger) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if len(arguments) > 0 && arguments[0] == "admin" {
+		return admincli.Run(ctx, arguments[1:], admincli.Environment{Getenv: os.Getenv, ReadFile: os.ReadFile, Output: output, ErrorOutput: errorOutput})
+	}
 	if len(arguments) != 1 {
 		fmt.Fprint(errorOutput, usage)
 		return 2
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	var err error
 	switch arguments[0] {
@@ -219,14 +224,28 @@ func verifyAccessLog(ctx context.Context, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	verification, err := app.VerifyAccessLog(ctx, cfg)
+	dependencies, err := loadDependencies(ctx, cfg)
 	if err != nil {
 		return err
 	}
+	report, err := app.VerifyAccessLog(ctx, cfg, dependencies)
+	if err != nil {
+		return err
+	}
+	chain := report.Chain
 	fmt.Fprintf(output, "checked_entry_count=%d unsigned_entry_count=%d unverifiable_entry_count=%d unverifiable_master_key_ids=%v mismatched_entry_ids=%v\n",
-		verification.CheckedEntryCount, verification.UnsignedEntryCount, verification.UnverifiableEntryCount, verification.UnverifiableMasterKeyIDs, verification.MismatchedEntryIDs)
-	if !verification.Intact() {
-		return fmt.Errorf("%d access log entries fail their integrity check", len(verification.MismatchedEntryIDs))
+		chain.CheckedEntryCount, chain.UnsignedEntryCount, chain.UnverifiableEntryCount, chain.UnverifiableMasterKeyIDs, chain.MismatchedEntryIDs)
+	if report.AnchorFound {
+		fmt.Fprintf(output, "anchor_status=%s anchor_signature_checked=%t anchored_at=%s anchored_head_entry_id=%d newest_entry_id=%d\n",
+			report.Anchor.Status, report.Anchor.SignatureChecked, report.Anchor.AnchoredAt.UTC().Format(time.RFC3339), report.Anchor.AnchorHeadEntryID, report.Anchor.NewestEntryID)
+	} else {
+		fmt.Fprintln(output, "anchor_status=no_anchor_in_bucket")
+	}
+	if !chain.Intact() {
+		return fmt.Errorf("%d access log entries fail their integrity check", len(chain.MismatchedEntryIDs))
+	}
+	if !report.Intact() {
+		return fmt.Errorf("the access log does not match the newest anchor in the bucket (%s)", report.Anchor.Status)
 	}
 	return nil
 }
@@ -237,7 +256,7 @@ func generateClientKey(output, errorOutput io.Writer) error {
 		return err
 	}
 	fmt.Fprintln(errorOutput, "WARNING: the private line below is a secret. Store it only where the client runs; the vault needs only the public line.")
-	fmt.Fprintln(errorOutput, "Add the public line to VAULT_CLIENT_PUBLIC_KEYS as <client key id>=<public line>@<tenants>")
+	fmt.Fprintln(errorOutput, "Add the public line to VAULT_CLIENT_PUBLIC_KEYS as <client key id>=<public line>@<tenants> (read-only) or <client key id>=<public line>@<tenants>:write (creates keys)")
 	fmt.Fprintf(output, "private=%s\npublic=%s\n", privateLine, publicLine)
 	return nil
 }

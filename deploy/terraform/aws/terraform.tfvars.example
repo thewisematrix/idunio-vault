@@ -22,4 +22,4 @@ backup_prefix      = "<prefix inside the bucket>"
 
 master_keys_secret_arn = "arn:aws:secretsmanager:<region>:<account>:secret:<name of the master keys secret>"
 
-client_public_keys = "<id>=<public key>;<id>=<public key>@<tenant>|<tenant>"
+client_public_keys = "<application id>=<public key>@<tenant>|<tenant>;<operator id>=<public key>@*:write"

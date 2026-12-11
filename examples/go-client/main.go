@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/hpke"
 	"crypto/rand"
 	"crypto/sha256"
@@ -22,9 +25,22 @@ import (
 
 const (
 	requestSignatureLabel = "IDUNIO-VAULT-REQUEST-V1"
-	sealInfo              = "idunio-vault/sealed-data-key/v1"
-	sealAADLabel          = "IDUNIO-VAULT-SEALED-DATA-KEY-V1"
 	x25519EncSize         = 32
+
+	tenantKeySealInfo     = "idunio-vault/sealed-tenant-key/v1"
+	tenantKeySealAADLabel = "IDUNIO-VAULT-SEALED-TENANT-KEY-V1"
+
+	quarantineSealInfo     = "idunio-vault/quarantine-batch-key/v1"
+	quarantineSealAADLabel = "IDUNIO-VAULT-QUARANTINE-BATCH-KEY-V1"
+
+	unsealedSealInfo     = "idunio-vault/unsealed-batch-key/v1"
+	unsealedSealAADLabel = "IDUNIO-VAULT-UNSEALED-BATCH-KEY-V1"
+
+	indexTokenVersion      = "idx1"
+	encryptedValueVersion  = "enc1"
+	indexTokenDomain       = "idunio-vault/index-token/v1"
+	encryptedValueDomain   = "idunio-vault/encrypted-value/v1"
+	signedBeforeStartError = "request_signed_before_vault_start"
 )
 
 var encoding = base64.RawURLEncoding
@@ -37,22 +53,54 @@ type Client struct {
 	HTTP       *http.Client
 }
 
-type DataKey struct {
+type TenantKey struct {
 	KeyID      string
 	Tenant     string
+	Purpose    string
 	Generation int64
 	IsActive   bool
 	CreatedAt  string
 	Material   []byte
 }
 
-type sealedDataKey struct {
-	KeyID         string `json:"key_id"`
-	Tenant        string `json:"tenant"`
-	Generation    int64  `json:"generation"`
-	SealedDataKey string `json:"sealed_data_key"`
-	IsActive      bool   `json:"is_active"`
-	CreatedAt     string `json:"created_at"`
+type KeyReference struct {
+	Tenant  string `json:"tenant"`
+	Purpose string `json:"purpose"`
+	KeyID   string `json:"key_id"`
+}
+
+type QuarantinePublicKey struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Generation int64  `json:"generation"`
+	PublicKey  string `json:"public_key"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type SealedBatchKey struct {
+	BatchID         string `json:"batch_id"`
+	QuarantineKeyID string `json:"quarantine_key_id"`
+	SealedBatchKey  string `json:"sealed_batch_key"`
+}
+
+type sealedTenantKey struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Purpose    string `json:"purpose"`
+	Generation int64  `json:"generation"`
+	SealedKey  string `json:"sealed_key"`
+	IsActive   bool   `json:"is_active"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type VaultError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *VaultError) Error() string {
+	return fmt.Sprintf("vault answered %d %s: %s", e.Status, e.Code, e.Message)
 }
 
 func GenerateKeys() (privateLine, publicLine string, err error) {
@@ -94,18 +142,32 @@ func canonicalRequest(method, requestURI string, body []byte, timestamp, nonce, 
 	return []byte(strings.Join([]string{requestSignatureLabel, method, requestURI, hex.EncodeToString(bodyHash[:]), timestamp, nonce, keyID}, "\n"))
 }
 
-func (c *Client) do(method, requestURI string, body []byte) (status int, responseBody []byte, nonce string, err error) {
+func lines(values ...string) []byte {
+	return []byte(strings.Join(values, "\n"))
+}
+
+func (c *Client) do(method, requestURI string, body []byte) ([]byte, string, error) {
+	responseBody, nonce, err := c.doOnce(method, requestURI, body)
+	var vaultError *VaultError
+	if errors.As(err, &vaultError) && vaultError.Code == signedBeforeStartError {
+		time.Sleep(1100 * time.Millisecond)
+		return c.doOnce(method, requestURI, body)
+	}
+	return responseBody, nonce, err
+}
+
+func (c *Client) doOnce(method, requestURI string, body []byte) ([]byte, string, error) {
 	nonceBytes := make([]byte, 16)
 	if _, err := rand.Read(nonceBytes); err != nil {
-		return 0, nil, "", err
+		return nil, "", err
 	}
-	nonce = encoding.EncodeToString(nonceBytes)
+	nonce := encoding.EncodeToString(nonceBytes)
 	timestamp := time.Now().UTC().Format(time.RFC3339)
 	signature := ed25519.Sign(c.SigningKey, canonicalRequest(method, requestURI, body, timestamp, nonce, c.KeyID))
 
 	request, err := http.NewRequest(method, strings.TrimSuffix(c.BaseURL, "/")+requestURI, bytes.NewReader(body))
 	if err != nil {
-		return 0, nil, "", err
+		return nil, "", err
 	}
 	request.Header.Set("Vault-Client-Key-Id", c.KeyID)
 	request.Header.Set("Vault-Timestamp", timestamp)
@@ -120,91 +182,240 @@ func (c *Client) do(method, requestURI string, body []byte) (status int, respons
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return 0, nil, "", err
+		return nil, "", err
 	}
 	defer response.Body.Close()
-	responseBody, err = io.ReadAll(io.LimitReader(response.Body, 8<<20))
-	return response.StatusCode, responseBody, nonce, err
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	if response.StatusCode != http.StatusOK {
+		var decoded struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		_ = json.Unmarshal(responseBody, &decoded)
+		return nil, "", &VaultError{Status: response.StatusCode, Code: decoded.Error.Code, Message: decoded.Error.Message}
+	}
+	return responseBody, nonce, nil
 }
 
-func (c *Client) open(nonce string, sealed sealedDataKey) (DataKey, error) {
-	decoded, err := encoding.DecodeString(sealed.SealedDataKey)
+func open(recipient hpke.PrivateKey, info string, aad []byte, sealed string) ([]byte, error) {
+	decoded, err := encoding.DecodeString(sealed)
 	if err != nil || len(decoded) <= x25519EncSize {
-		return DataKey{}, errors.New("malformed sealed_data_key")
+		return nil, errors.New("malformed sealed value")
 	}
-	aad := strings.Join([]string{sealAADLabel, c.KeyID, nonce, sealed.Tenant, sealed.KeyID, strconv.FormatInt(sealed.Generation, 10), sealed.CreatedAt}, "\n")
-	recipient, err := hpke.NewRecipient(decoded[:x25519EncSize], c.SealingKey, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(sealInfo))
+	receiver, err := hpke.NewRecipient(decoded[:x25519EncSize], recipient, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(info))
 	if err != nil {
-		return DataKey{}, err
+		return nil, err
 	}
-	material, err := recipient.Open([]byte(aad), decoded[x25519EncSize:])
+	plaintext, err := receiver.Open(aad, decoded[x25519EncSize:])
 	if err != nil {
-		return DataKey{}, errors.New("sealed_data_key did not open; the response does not belong to this request or key")
+		return nil, errors.New("sealed value did not open; the response does not belong to this request or key")
 	}
-	return DataKey{KeyID: sealed.KeyID, Tenant: sealed.Tenant, Generation: sealed.Generation, IsActive: sealed.IsActive, CreatedAt: sealed.CreatedAt, Material: material}, nil
+	return plaintext, nil
 }
 
-func (c *Client) GetOrCreateActiveDataKey(tenant string) (DataKey, error) {
-	status, body, nonce, err := c.do(http.MethodPost, "/v1/tenants/"+tenant+"/data-keys/get-or-create-active", nil)
+func (c *Client) openTenantKey(nonce string, sealed sealedTenantKey) (TenantKey, error) {
+	aad := lines(tenantKeySealAADLabel, c.KeyID, nonce, sealed.Tenant, sealed.Purpose, sealed.KeyID, strconv.FormatInt(sealed.Generation, 10), sealed.CreatedAt)
+	material, err := open(c.SealingKey, tenantKeySealInfo, aad, sealed.SealedKey)
 	if err != nil {
-		return DataKey{}, err
+		return TenantKey{}, err
 	}
-	if status != http.StatusOK && status != http.StatusCreated {
-		return DataKey{}, fmt.Errorf("vault answered %d: %s", status, body)
+	return TenantKey{KeyID: sealed.KeyID, Tenant: sealed.Tenant, Purpose: sealed.Purpose, Generation: sealed.Generation, IsActive: sealed.IsActive, CreatedAt: sealed.CreatedAt, Material: material}, nil
+}
+
+func (c *Client) GetActiveKey(tenant, purpose string) (TenantKey, error) {
+	body, nonce, err := c.do(http.MethodGet, "/v1/tenants/"+tenant+"/keys/"+purpose+"/active", nil)
+	if err != nil {
+		return TenantKey{}, err
 	}
 	var response struct {
-		DataKey sealedDataKey `json:"data_key"`
+		Key sealedTenantKey `json:"key"`
 	}
 	if err := json.Unmarshal(body, &response); err != nil {
-		return DataKey{}, err
+		return TenantKey{}, err
 	}
-	return c.open(nonce, response.DataKey)
+	return c.openTenantKey(nonce, response.Key)
 }
 
-func (c *Client) GetDataKeys(references map[string][]string) ([]DataKey, error) {
-	type reference struct {
-		Tenant string `json:"tenant"`
-		KeyID  string `json:"key_id"`
-	}
-	var request struct {
-		DataKeys []reference `json:"data_keys"`
-	}
-	for tenant, keyIDs := range references {
-		for _, keyID := range keyIDs {
-			request.DataKeys = append(request.DataKeys, reference{Tenant: tenant, KeyID: keyID})
-		}
-	}
-	body, err := json.Marshal(request)
+func (c *Client) GetKeys(references []KeyReference) ([]TenantKey, error) {
+	body, err := json.Marshal(map[string][]KeyReference{"keys": references})
 	if err != nil {
 		return nil, err
 	}
-	status, responseBody, nonce, err := c.do(http.MethodPost, "/v1/data-keys/batch-get", body)
+	responseBody, nonce, err := c.do(http.MethodPost, "/v1/keys/batch-get", body)
 	if err != nil {
 		return nil, err
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("vault answered %d: %s", status, responseBody)
 	}
 	var response struct {
-		DataKeys []sealedDataKey `json:"data_keys"`
+		Keys []sealedTenantKey `json:"keys"`
 	}
 	if err := json.Unmarshal(responseBody, &response); err != nil {
 		return nil, err
 	}
-	dataKeys := make([]DataKey, 0, len(response.DataKeys))
-	for _, sealed := range response.DataKeys {
-		dataKey, err := c.open(nonce, sealed)
+	tenantKeys := make([]TenantKey, 0, len(response.Keys))
+	for _, sealed := range response.Keys {
+		tenantKey, err := c.openTenantKey(nonce, sealed)
 		if err != nil {
 			return nil, err
 		}
-		dataKeys = append(dataKeys, dataKey)
+		tenantKeys = append(tenantKeys, tenantKey)
 	}
-	return dataKeys, nil
+	return tenantKeys, nil
+}
+
+func (c *Client) GetQuarantinePublicKey(tenant string) (QuarantinePublicKey, error) {
+	body, _, err := c.do(http.MethodGet, "/v1/tenants/"+tenant+"/quarantine-public-key", nil)
+	if err != nil {
+		return QuarantinePublicKey{}, err
+	}
+	var response struct {
+		QuarantinePublicKey QuarantinePublicKey `json:"quarantine_public_key"`
+	}
+	if err := json.Unmarshal(body, &response); err != nil {
+		return QuarantinePublicKey{}, err
+	}
+	return response.QuarantinePublicKey, nil
+}
+
+func NewBatchKey() ([]byte, error) {
+	batchKey := make([]byte, 32)
+	_, err := rand.Read(batchKey)
+	return batchKey, err
+}
+
+func SealBatchKeyForQuarantine(publicKey QuarantinePublicKey, batchID string, batchKey []byte) (SealedBatchKey, error) {
+	raw, err := encoding.DecodeString(publicKey.PublicKey)
+	if err != nil {
+		return SealedBatchKey{}, errors.New("invalid quarantine public key")
+	}
+	recipient, err := hpke.DHKEM(ecdh.X25519()).NewPublicKey(raw)
+	if err != nil {
+		return SealedBatchKey{}, errors.New("invalid quarantine public key")
+	}
+	encapsulatedKey, sender, err := hpke.NewSender(recipient, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(quarantineSealInfo))
+	if err != nil {
+		return SealedBatchKey{}, err
+	}
+	ciphertext, err := sender.Seal(lines(quarantineSealAADLabel, publicKey.Tenant, publicKey.KeyID, batchID), batchKey)
+	if err != nil {
+		return SealedBatchKey{}, err
+	}
+	return SealedBatchKey{BatchID: batchID, QuarantineKeyID: publicKey.KeyID, SealedBatchKey: encoding.EncodeToString(append(encapsulatedKey, ciphertext...))}, nil
+}
+
+func (c *Client) UnsealBatchKeys(tenant string, sealedBatchKeys []SealedBatchKey) (map[string][]byte, map[string]string, error) {
+	body, err := json.Marshal(map[string][]SealedBatchKey{"sealed_batch_keys": sealedBatchKeys})
+	if err != nil {
+		return nil, nil, err
+	}
+	responseBody, nonce, err := c.do(http.MethodPost, "/v1/tenants/"+tenant+"/quarantine-keys/unseal", body)
+	if err != nil {
+		return nil, nil, err
+	}
+	var response struct {
+		BatchKeys []struct {
+			BatchID                 string `json:"batch_id"`
+			QuarantineKeyID         string `json:"quarantine_key_id"`
+			SealedBatchKeyForClient string `json:"sealed_batch_key_for_client"`
+		} `json:"batch_keys"`
+		FailedBatchKeys []struct {
+			BatchID string `json:"batch_id"`
+			Reason  string `json:"reason"`
+		} `json:"failed_batch_keys"`
+	}
+	if err := json.Unmarshal(responseBody, &response); err != nil {
+		return nil, nil, err
+	}
+	opened := map[string][]byte{}
+	for _, batchKey := range response.BatchKeys {
+		aad := lines(unsealedSealAADLabel, c.KeyID, nonce, tenant, batchKey.QuarantineKeyID, batchKey.BatchID)
+		material, err := open(c.SealingKey, unsealedSealInfo, aad, batchKey.SealedBatchKeyForClient)
+		if err != nil {
+			return nil, nil, err
+		}
+		opened[batchKey.BatchID] = material
+	}
+	failed := map[string]string{}
+	for _, failure := range response.FailedBatchKeys {
+		failed[failure.BatchID] = failure.Reason
+	}
+	return opened, failed, nil
+}
+
+func IndexToken(indexKey TenantKey, identifierType, normalizedValue string) string {
+	mac := hmac.New(sha256.New, indexKey.Material)
+	mac.Write([]byte(indexTokenDomain + "\x00" + identifierType + "\x00" + normalizedValue))
+	return indexTokenVersion + "." + indexKey.KeyID + "." + encoding.EncodeToString(mac.Sum(nil))
+}
+
+func encryptedValueAAD(identifierType, keyID string) []byte {
+	return []byte(encryptedValueDomain + "\x00" + identifierType + "\x00" + keyID)
+}
+
+func EncryptValue(encryptionKey TenantKey, identifierType, value string) (string, error) {
+	block, err := aes.NewCipher(encryptionKey.Material)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := aead.Seal(nonce, nonce, []byte(value), encryptedValueAAD(identifierType, encryptionKey.KeyID))
+	return encryptedValueVersion + "." + encryptionKey.KeyID + "." + encoding.EncodeToString(sealed), nil
+}
+
+func EncryptedValueKeyID(encrypted string) (string, error) {
+	parts := strings.Split(encrypted, ".")
+	if len(parts) != 3 || parts[0] != encryptedValueVersion {
+		return "", errors.New("encrypted value must be enc1.<key_id>.<base64url>")
+	}
+	return parts[1], nil
+}
+
+func DecryptValue(encryptionKeys map[string]TenantKey, identifierType, encrypted string) (string, error) {
+	keyID, err := EncryptedValueKeyID(encrypted)
+	if err != nil {
+		return "", err
+	}
+	encryptionKey, found := encryptionKeys[keyID]
+	if !found {
+		return "", fmt.Errorf("encryption key %s is not loaded; fetch it with POST /v1/keys/batch-get", keyID)
+	}
+	sealed, err := encoding.DecodeString(strings.Split(encrypted, ".")[2])
+	if err != nil {
+		return "", errors.New("encrypted value is not base64url")
+	}
+	block, err := aes.NewCipher(encryptionKey.Material)
+	if err != nil {
+		return "", err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	if len(sealed) < aead.NonceSize()+aead.Overhead() {
+		return "", errors.New("encrypted value is too short")
+	}
+	plaintext, err := aead.Open(nil, sealed[:aead.NonceSize()], sealed[aead.NonceSize():], encryptedValueAAD(identifierType, keyID))
+	if err != nil {
+		return "", errors.New("encrypted value does not open with its key and identifier type")
+	}
+	return string(plaintext), nil
 }
 
 func main() {
+	usage := "usage: go-client generate-keys | go-client get-active <tenant> <index|encryption>"
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: go-client generate-keys | go-client get-active <tenant>")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -217,8 +428,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "keep the private line secret; give the vault only the public line")
 		fmt.Printf("private=%s\npublic=%s\n", privateLine, publicLine)
 	case "get-active":
-		if len(os.Args) != 3 {
-			fmt.Fprintln(os.Stderr, "usage: go-client get-active <tenant>")
+		if len(os.Args) != 4 {
+			fmt.Fprintln(os.Stderr, usage)
 			os.Exit(2)
 		}
 		signingKey, sealingKey, err := ParsePrivateLine(os.Getenv("VAULT_CLIENT_PRIVATE_KEY"))
@@ -227,14 +438,14 @@ func main() {
 			os.Exit(1)
 		}
 		client := &Client{BaseURL: os.Getenv("VAULT_URL"), KeyID: os.Getenv("VAULT_CLIENT_KEY_ID"), SigningKey: signingKey, SealingKey: sealingKey}
-		dataKey, err := client.GetOrCreateActiveDataKey(os.Args[2])
+		tenantKey, err := client.GetActiveKey(os.Args[2], os.Args[3])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Printf("key_id=%s tenant=%s generation=%d is_active=%t data_key_bytes=%d\n", dataKey.KeyID, dataKey.Tenant, dataKey.Generation, dataKey.IsActive, len(dataKey.Material))
+		fmt.Printf("key_id=%s tenant=%s purpose=%s generation=%d is_active=%t key_bytes=%d\n", tenantKey.KeyID, tenantKey.Tenant, tenantKey.Purpose, tenantKey.Generation, tenantKey.IsActive, len(tenantKey.Material))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: go-client generate-keys | go-client get-active <tenant>")
+		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
 }

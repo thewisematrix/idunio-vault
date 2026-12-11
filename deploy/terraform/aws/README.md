@@ -52,8 +52,10 @@ prints; it is the required variable. Keep the master key value in your
 password manager too: it is the only copy outside AWS.
 
 Callers are not secrets. `client_public_keys` holds the public key of each
-caller (`id=<public key>@tenant-a|tenant-b:read`, separated by `;`) and goes
-into the tfvars file like any other setting. Generate a caller key pair with
+caller (`id=<public key>@tenant-a|tenant-b`, separated by `;`) and goes
+into the tfvars file like any other setting. Entries are read-only; only the
+operator key that provisions tenants and rotates keys (`idunio-vault admin`)
+ends in `:write`. Generate a caller key pair with
 `idunio-vault generate-client-key` and keep the private half with the caller.
 
 ## 2. Pick the AMI and the image digest
@@ -101,7 +103,7 @@ terraform output vault_endpoint
 ```
 
 Wait for the AWS recommendation of 15 minutes between enabling versioning on
-a new bucket and the first write before creating the first data key.
+a new bucket and the first write before provisioning the first tenant.
 https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html
 
 `terraform apply` later does not replace the instance when the AMI or the user
@@ -161,6 +163,7 @@ public keys and limits only, never the master key.
 | `root_volume_size_gb` | required | root volume size |
 | `rate_limit_per_second` | `50` | `VAULT_RATE_LIMIT_PER_SECOND` |
 | `access_log_retention_days` | `400` | `VAULT_ACCESS_LOG_RETENTION_DAYS` |
+| `access_log_anchor_interval` | `5m` | `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` |
 | `backup_request_timeout` | `10s` | `VAULT_BACKUP_REQUEST_TIMEOUT` |
 | `container_memory_limit` | `1g` | memory limit passed to `docker run` |
 
@@ -183,7 +186,7 @@ The image is public on GHCR, so the instance only needs to pull it.
 ## Master key rotation and the bucket
 
 A rotation rewraps the current objects, but the previous versions keep the
-data keys wrapped by the retired master key. They disappear when
+tenant keys wrapped by the retired master key. They disappear when
 `noncurrent_version_expiration_days` pass. Until then anyone who can read the
 bucket and knows the retired key can unwrap them: rotate because a key may
 have leaked only buys safety after the old versions are gone. Lower

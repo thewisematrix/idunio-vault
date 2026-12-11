@@ -25,6 +25,7 @@ const (
 	HeaderRequestID       = "X-Request-Id"
 	batchItemsPerRateUnit = 50
 	trackedClientKeys     = 10000
+	quarantineKEM         = "DHKEM-X25519-HKDF-SHA256"
 )
 
 type Readiness func(ctx context.Context) (ready bool, report any)
@@ -45,44 +46,115 @@ type handler struct {
 	logger         *slog.Logger
 }
 
-type dataKeyResponse struct {
-	KeyID         string `json:"key_id"`
-	Tenant        string `json:"tenant"`
-	Generation    int64  `json:"generation"`
-	SealedDataKey string `json:"sealed_data_key"`
-	Sealing       string `json:"sealing"`
-	Algorithm     string `json:"algorithm"`
-	IsActive      bool   `json:"is_active"`
-	CreatedAt     string `json:"created_at"`
+type sealedTenantKeyResponse struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Purpose    string `json:"purpose"`
+	Generation int64  `json:"generation"`
+	SealedKey  string `json:"sealed_key"`
+	Sealing    string `json:"sealing"`
+	Algorithm  string `json:"algorithm"`
+	IsActive   bool   `json:"is_active"`
+	CreatedAt  string `json:"created_at"`
 }
 
-type singleDataKeyResponse struct {
-	DataKey dataKeyResponse `json:"data_key"`
+type singleSealedTenantKeyResponse struct {
+	Key sealedTenantKeyResponse `json:"key"`
 }
 
-type getOrCreateActiveDataKeyResponse struct {
-	DataKey    dataKeyResponse `json:"data_key"`
-	WasCreated bool            `json:"was_created"`
+type tenantKeyMetadataResponse struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Purpose    string `json:"purpose"`
+	Generation int64  `json:"generation"`
+	Algorithm  string `json:"algorithm"`
+	IsActive   bool   `json:"is_active"`
+	CreatedAt  string `json:"created_at"`
+	PublicKey  string `json:"public_key,omitempty"`
 }
 
-type dataKeyReferenceRequest struct {
-	Tenant string `json:"tenant"`
-	KeyID  string `json:"key_id"`
+type createdTenantKeyResponse struct {
+	Key tenantKeyMetadataResponse `json:"key"`
 }
 
-type batchGetDataKeysRequest struct {
-	DataKeys []dataKeyReferenceRequest `json:"data_keys"`
+type provisionedTenantKeyResponse struct {
+	tenantKeyMetadataResponse
+	WasCreated bool `json:"was_created"`
 }
 
-type missingDataKeyResponse struct {
-	Tenant string `json:"tenant"`
-	KeyID  string `json:"key_id"`
-	Reason string `json:"reason"`
+type provisionTenantKeysResponse struct {
+	Tenant string                         `json:"tenant"`
+	Keys   []provisionedTenantKeyResponse `json:"keys"`
 }
 
-type batchGetDataKeysResponse struct {
-	DataKeys        []dataKeyResponse        `json:"data_keys"`
-	MissingDataKeys []missingDataKeyResponse `json:"missing_data_keys"`
+type listTenantKeysResponse struct {
+	Tenant string                      `json:"tenant"`
+	Keys   []tenantKeyMetadataResponse `json:"keys"`
+}
+
+type quarantinePublicKeyResponse struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Generation int64  `json:"generation"`
+	PublicKey  string `json:"public_key"`
+	KEM        string `json:"kem"`
+	Sealing    string `json:"sealing"`
+	CreatedAt  string `json:"created_at"`
+}
+
+type getQuarantinePublicKeyResponse struct {
+	QuarantinePublicKey quarantinePublicKeyResponse `json:"quarantine_public_key"`
+}
+
+type tenantKeyReferenceRequest struct {
+	Tenant  string `json:"tenant"`
+	Purpose string `json:"purpose"`
+	KeyID   string `json:"key_id"`
+}
+
+type batchGetTenantKeysRequest struct {
+	Keys []tenantKeyReferenceRequest `json:"keys"`
+}
+
+type missingTenantKeyResponse struct {
+	Tenant  string `json:"tenant"`
+	Purpose string `json:"purpose"`
+	KeyID   string `json:"key_id"`
+	Reason  string `json:"reason"`
+}
+
+type batchGetTenantKeysResponse struct {
+	Keys        []sealedTenantKeyResponse  `json:"keys"`
+	MissingKeys []missingTenantKeyResponse `json:"missing_keys"`
+}
+
+type sealedBatchKeyRequest struct {
+	BatchID         string `json:"batch_id"`
+	QuarantineKeyID string `json:"quarantine_key_id"`
+	SealedBatchKey  string `json:"sealed_batch_key"`
+}
+
+type unsealQuarantineBatchKeysRequest struct {
+	SealedBatchKeys []sealedBatchKeyRequest `json:"sealed_batch_keys"`
+}
+
+type unsealedBatchKeyResponse struct {
+	BatchID                 string `json:"batch_id"`
+	QuarantineKeyID         string `json:"quarantine_key_id"`
+	SealedBatchKeyForClient string `json:"sealed_batch_key_for_client"`
+	Sealing                 string `json:"sealing"`
+}
+
+type failedBatchKeyResponse struct {
+	BatchID         string `json:"batch_id"`
+	QuarantineKeyID string `json:"quarantine_key_id"`
+	Reason          string `json:"reason"`
+}
+
+type unsealQuarantineBatchKeysResponse struct {
+	Tenant          string                     `json:"tenant"`
+	BatchKeys       []unsealedBatchKeyResponse `json:"batch_keys"`
+	FailedBatchKeys []failedBatchKeyResponse   `json:"failed_batch_keys"`
 }
 
 type errorDetail struct {
@@ -117,10 +189,14 @@ func NewHandler(options Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", h.handleReadyz)
-	mux.HandleFunc("POST /v1/tenants/{tenant}/data-keys/get-or-create-active", h.authenticated(h.handleGetOrCreateActiveDataKey))
-	mux.HandleFunc("POST /v1/tenants/{tenant}/data-keys", h.authenticated(h.handleCreateDataKey))
-	mux.HandleFunc("GET /v1/tenants/{tenant}/data-keys/{key_id}", h.authenticated(h.handleGetDataKey))
-	mux.HandleFunc("POST /v1/data-keys/batch-get", h.authenticated(h.handleBatchGetDataKeys))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/provision-keys", h.authenticated(h.handleProvisionTenantKeys))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/keys", h.authenticated(h.handleListTenantKeys))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/keys/{purpose}/active", h.authenticated(h.handleGetActiveTenantKey))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/keys/{purpose}/create-next-generation", h.authenticated(h.handleCreateNextGeneration))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/keys/{purpose}/{key_id}", h.authenticated(h.handleGetTenantKey))
+	mux.HandleFunc("POST /v1/keys/batch-get", h.authenticated(h.handleBatchGetTenantKeys))
+	mux.HandleFunc("GET /v1/tenants/{tenant}/quarantine-public-key", h.authenticated(h.handleGetQuarantinePublicKey))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/quarantine-keys/unseal", h.authenticated(h.handleUnsealQuarantineBatchKeys))
 	mux.HandleFunc("/", handleRouteNotFound)
 	return observed(mux, options.Logger)
 }
@@ -214,118 +290,236 @@ func handleRouteNotFound(writer http.ResponseWriter, _ *http.Request) {
 	writeError(writer, http.StatusNotFound, "route_not_found", "no route matches this method and path; see the API contract in the README")
 }
 
-func (h *handler) handleGetOrCreateActiveDataKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
-	dataKey, created, err := h.service.GetOrCreateActiveDataKey(request.Context(), authenticated.caller, request.PathValue("tenant"))
+func formatTime(moment time.Time) string {
+	return moment.UTC().Format(time.RFC3339Nano)
+}
+
+func metadataResponse(metadata vault.TenantKeyMetadata) tenantKeyMetadataResponse {
+	response := tenantKeyMetadataResponse{
+		KeyID:      metadata.KeyID,
+		Tenant:     metadata.Tenant,
+		Purpose:    metadata.Purpose,
+		Generation: metadata.Generation,
+		Algorithm:  vault.KeyAlgorithm(metadata.Purpose),
+		IsActive:   metadata.IsActive,
+		CreatedAt:  formatTime(metadata.CreatedAt),
+	}
+	if len(metadata.PublicKey) > 0 {
+		response.PublicKey = clientauth.EncodeKeyBytes(metadata.PublicKey)
+	}
+	return response
+}
+
+func (h *handler) handleProvisionTenantKeys(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	tenant := request.PathValue("tenant")
+	provisioned, err := h.service.ProvisionTenant(request.Context(), authenticated.caller, tenant)
 	if err != nil {
 		h.writeServiceError(writer, request, err)
 		return
 	}
-	sealed, err := sealForClient(authenticated, dataKey)
-	if err != nil {
-		h.writeServiceError(writer, request, err)
-		return
-	}
+	response := provisionTenantKeysResponse{Tenant: tenant, Keys: make([]provisionedTenantKeyResponse, 0, len(provisioned))}
 	status := http.StatusOK
-	if created {
-		status = http.StatusCreated
+	for _, key := range provisioned {
+		if key.WasCreated {
+			status = http.StatusCreated
+		}
+		response.Keys = append(response.Keys, provisionedTenantKeyResponse{tenantKeyMetadataResponse: metadataResponse(key.TenantKeyMetadata), WasCreated: key.WasCreated})
 	}
-	writeJSON(writer, status, getOrCreateActiveDataKeyResponse{DataKey: sealed, WasCreated: created})
+	writeJSON(writer, status, response)
 }
 
-func (h *handler) handleCreateDataKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
-	dataKey, err := h.service.CreateDataKey(request.Context(), authenticated.caller, request.PathValue("tenant"))
+func (h *handler) handleListTenantKeys(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	tenant := request.PathValue("tenant")
+	listed, err := h.service.ListTenantKeys(request.Context(), authenticated.caller, tenant)
 	if err != nil {
 		h.writeServiceError(writer, request, err)
 		return
 	}
-	sealed, err := sealForClient(authenticated, dataKey)
-	if err != nil {
-		h.writeServiceError(writer, request, err)
-		return
+	response := listTenantKeysResponse{Tenant: tenant, Keys: make([]tenantKeyMetadataResponse, 0, len(listed))}
+	for _, metadata := range listed {
+		response.Keys = append(response.Keys, metadataResponse(metadata))
 	}
-	writeJSON(writer, http.StatusCreated, singleDataKeyResponse{DataKey: sealed})
+	writeJSON(writer, http.StatusOK, response)
 }
 
-func (h *handler) handleGetDataKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
-	dataKey, err := h.service.GetDataKey(request.Context(), authenticated.caller, request.PathValue("tenant"), request.PathValue("key_id"))
-	if err != nil {
-		h.writeServiceError(writer, request, err)
-		return
-	}
-	sealed, err := sealForClient(authenticated, dataKey)
-	if err != nil {
-		h.writeServiceError(writer, request, err)
-		return
-	}
-	writeJSON(writer, http.StatusOK, singleDataKeyResponse{DataKey: sealed})
+func (h *handler) handleGetActiveTenantKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	tenantKey, err := h.service.GetActiveTenantKey(request.Context(), authenticated.caller, request.PathValue("tenant"), request.PathValue("purpose"))
+	h.writeSealedTenantKey(writer, request, authenticated, tenantKey, err)
 }
 
-func (h *handler) handleBatchGetDataKeys(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
-	var body batchGetDataKeysRequest
-	decoder := json.NewDecoder(bytes.NewReader(authenticated.body))
+func (h *handler) handleGetTenantKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	tenantKey, err := h.service.GetTenantKey(request.Context(), authenticated.caller, request.PathValue("tenant"), request.PathValue("purpose"), request.PathValue("key_id"))
+	h.writeSealedTenantKey(writer, request, authenticated, tenantKey, err)
+}
+
+func (h *handler) writeSealedTenantKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest, tenantKey vault.TenantKey, err error) {
+	if err != nil {
+		h.writeServiceError(writer, request, err)
+		return
+	}
+	sealed, err := sealForClient(authenticated, tenantKey)
+	if err != nil {
+		h.writeServiceError(writer, request, err)
+		return
+	}
+	writeJSON(writer, http.StatusOK, singleSealedTenantKeyResponse{Key: sealed})
+}
+
+func (h *handler) handleCreateNextGeneration(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	created, err := h.service.CreateNextGeneration(request.Context(), authenticated.caller, request.PathValue("tenant"), request.PathValue("purpose"))
+	if err != nil {
+		h.writeServiceError(writer, request, err)
+		return
+	}
+	writeJSON(writer, http.StatusCreated, createdTenantKeyResponse{Key: metadataResponse(created)})
+}
+
+func (h *handler) handleGetQuarantinePublicKey(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	metadata, err := h.service.GetQuarantinePublicKey(request.Context(), authenticated.caller, request.PathValue("tenant"))
+	if err != nil {
+		h.writeServiceError(writer, request, err)
+		return
+	}
+	writeJSON(writer, http.StatusOK, getQuarantinePublicKeyResponse{QuarantinePublicKey: quarantinePublicKeyResponse{
+		KeyID:      metadata.KeyID,
+		Tenant:     metadata.Tenant,
+		Generation: metadata.Generation,
+		PublicKey:  clientauth.EncodeKeyBytes(metadata.PublicKey),
+		KEM:        quarantineKEM,
+		Sealing:    clientauth.SealingAlgorithm,
+		CreatedAt:  formatTime(metadata.CreatedAt),
+	}})
+}
+
+func decodeBody(body []byte, destination any) bool {
+	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&body); err != nil || decoder.More() {
-		writeError(writer, http.StatusBadRequest, "invalid_request_body", `the request body must be a single JSON object shaped like {"data_keys":[{"tenant":"<tenant>","key_id":"<key_id>"}]}`)
+	return decoder.Decode(destination) == nil && !decoder.More()
+}
+
+func (h *handler) chargeBatch(writer http.ResponseWriter, clientKeyID string, items int) bool {
+	extraCost := items / batchItemsPerRateUnit
+	if extraCost == 0 || h.requestLimiter.AllowN(clientKeyID, extraCost) {
+		return true
+	}
+	writer.Header().Set("Retry-After", "1")
+	writeError(writer, http.StatusTooManyRequests, "rate_limit_exceeded", "the batch exceeds the rate available to the client key; retry after a second or send fewer entries")
+	return false
+}
+
+func (h *handler) handleBatchGetTenantKeys(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	var body batchGetTenantKeysRequest
+	if !decodeBody(authenticated.body, &body) {
+		writeErrorWithRequestID(writer, request, http.StatusBadRequest, "invalid_request_body", `the request body must be a single JSON object shaped like {"keys":[{"tenant":"<tenant>","purpose":"index or encryption","key_id":"<key_id>"}]}`)
 		return
 	}
-	if extraCost := len(body.DataKeys) / batchItemsPerRateUnit; extraCost > 0 && !h.requestLimiter.AllowN(authenticated.clientKey.ID, extraCost) {
-		writer.Header().Set("Retry-After", "1")
-		writeError(writer, http.StatusTooManyRequests, "rate_limit_exceeded", "the batch exceeds the rate available to the client key; retry after a second or send fewer keys")
+	if !h.chargeBatch(writer, authenticated.clientKey.ID, len(body.Keys)) {
 		return
 	}
-	references := make([]vault.DataKeyReference, len(body.DataKeys))
-	for index, reference := range body.DataKeys {
-		references[index] = vault.DataKeyReference{Tenant: reference.Tenant, KeyID: reference.KeyID}
+	references := make([]vault.TenantKeyReference, len(body.Keys))
+	for index, reference := range body.Keys {
+		references[index] = vault.TenantKeyReference{Tenant: reference.Tenant, Purpose: reference.Purpose, KeyID: reference.KeyID}
 	}
-	result, err := h.service.GetDataKeys(request.Context(), authenticated.caller, references)
+	result, err := h.service.GetTenantKeys(request.Context(), authenticated.caller, references)
 	if err != nil {
 		h.writeServiceError(writer, request, err)
 		return
 	}
-	response := batchGetDataKeysResponse{
-		DataKeys:        make([]dataKeyResponse, 0, len(result.DataKeys)),
-		MissingDataKeys: make([]missingDataKeyResponse, 0, len(result.MissingDataKeys)),
+	response := batchGetTenantKeysResponse{
+		Keys:        make([]sealedTenantKeyResponse, 0, len(result.TenantKeys)),
+		MissingKeys: make([]missingTenantKeyResponse, 0, len(result.MissingTenantKeys)),
 	}
-	for index, dataKey := range result.DataKeys {
-		sealed, err := sealForClient(authenticated, dataKey)
+	for index, tenantKey := range result.TenantKeys {
+		sealed, err := sealForClient(authenticated, tenantKey)
 		if err != nil {
-			for _, remaining := range result.DataKeys[index+1:] {
+			for _, remaining := range result.TenantKeys[index+1:] {
 				clear(remaining.Material)
 			}
 			h.writeServiceError(writer, request, err)
 			return
 		}
-		response.DataKeys = append(response.DataKeys, sealed)
+		response.Keys = append(response.Keys, sealed)
 	}
-	for _, missing := range result.MissingDataKeys {
-		response.MissingDataKeys = append(response.MissingDataKeys, missingDataKeyResponse{Tenant: missing.Tenant, KeyID: missing.KeyID, Reason: "data_key_not_found"})
+	for _, missing := range result.MissingTenantKeys {
+		response.MissingKeys = append(response.MissingKeys, missingTenantKeyResponse{Tenant: missing.Tenant, Purpose: missing.Purpose, KeyID: missing.KeyID, Reason: "tenant_key_not_found"})
 	}
 	writeJSON(writer, http.StatusOK, response)
 }
 
-func sealForClient(authenticated authenticatedRequest, dataKey vault.DataKey) (dataKeyResponse, error) {
-	defer clear(dataKey.Material)
-	createdAt := dataKey.CreatedAt.UTC().Format(time.RFC3339Nano)
-	sealed, err := clientauth.SealDataKey(authenticated.clientKey.SealingKey, clientauth.SealBinding{
+func (h *handler) handleUnsealQuarantineBatchKeys(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	var body unsealQuarantineBatchKeysRequest
+	if !decodeBody(authenticated.body, &body) {
+		writeErrorWithRequestID(writer, request, http.StatusBadRequest, "invalid_request_body", `the request body must be a single JSON object shaped like {"sealed_batch_keys":[{"batch_id":"<batch id>","quarantine_key_id":"qk_...","sealed_batch_key":"<base64url>"}]}`)
+		return
+	}
+	if !h.chargeBatch(writer, authenticated.clientKey.ID, len(body.SealedBatchKeys)) {
+		return
+	}
+	tenant := request.PathValue("tenant")
+	sealedBatchKeys := make([]vault.SealedBatchKey, len(body.SealedBatchKeys))
+	for index, sealed := range body.SealedBatchKeys {
+		sealedBatchKeys[index] = vault.SealedBatchKey{BatchID: sealed.BatchID, QuarantineKeyID: sealed.QuarantineKeyID, SealedBatchKey: sealed.SealedBatchKey}
+	}
+	result, err := h.service.UnsealQuarantineBatchKeys(request.Context(), authenticated.caller, tenant, sealedBatchKeys)
+	if err != nil {
+		h.writeServiceError(writer, request, err)
+		return
+	}
+	defer vault.ClearUnsealedBatchKeys(result.BatchKeys)
+	response := unsealQuarantineBatchKeysResponse{
+		Tenant:          tenant,
+		BatchKeys:       make([]unsealedBatchKeyResponse, 0, len(result.BatchKeys)),
+		FailedBatchKeys: make([]failedBatchKeyResponse, 0, len(result.FailedBatchKeys)),
+	}
+	for _, batchKey := range result.BatchKeys {
+		sealed, err := clientauth.SealUnsealedBatchKey(authenticated.clientKey.SealingKey, clientauth.UnsealedBatchKeyBinding{
+			ClientKeyID:     authenticated.clientKey.ID,
+			RequestNonce:    authenticated.nonce,
+			Tenant:          tenant,
+			QuarantineKeyID: batchKey.QuarantineKeyID,
+			BatchID:         batchKey.BatchID,
+		}, batchKey.Material)
+		if err != nil {
+			h.writeServiceError(writer, request, err)
+			return
+		}
+		response.BatchKeys = append(response.BatchKeys, unsealedBatchKeyResponse{BatchID: batchKey.BatchID, QuarantineKeyID: batchKey.QuarantineKeyID, SealedBatchKeyForClient: sealed, Sealing: clientauth.SealingAlgorithm})
+	}
+	for _, failed := range result.FailedBatchKeys {
+		reason := "sealed_batch_key_does_not_open"
+		if errors.Is(failed.Reason, vault.ErrQuarantineKeyNotFound) {
+			reason = "quarantine_key_not_found"
+		}
+		response.FailedBatchKeys = append(response.FailedBatchKeys, failedBatchKeyResponse{BatchID: failed.BatchID, QuarantineKeyID: failed.QuarantineKeyID, Reason: reason})
+	}
+	writeJSON(writer, http.StatusOK, response)
+}
+
+func sealForClient(authenticated authenticatedRequest, tenantKey vault.TenantKey) (sealedTenantKeyResponse, error) {
+	defer clear(tenantKey.Material)
+	createdAt := formatTime(tenantKey.CreatedAt)
+	sealed, err := clientauth.SealTenantKey(authenticated.clientKey.SealingKey, clientauth.TenantKeySealBinding{
 		ClientKeyID:  authenticated.clientKey.ID,
 		RequestNonce: authenticated.nonce,
-		Tenant:       dataKey.Tenant,
-		KeyID:        dataKey.KeyID,
-		Generation:   dataKey.Generation,
+		Tenant:       tenantKey.Tenant,
+		Purpose:      tenantKey.Purpose,
+		KeyID:        tenantKey.KeyID,
+		Generation:   tenantKey.Generation,
 		CreatedAt:    createdAt,
-	}, dataKey.Material)
+	}, tenantKey.Material)
 	if err != nil {
-		return dataKeyResponse{}, err
+		return sealedTenantKeyResponse{}, err
 	}
-	return dataKeyResponse{
-		KeyID:         dataKey.KeyID,
-		Tenant:        dataKey.Tenant,
-		Generation:    dataKey.Generation,
-		SealedDataKey: sealed,
-		Sealing:       clientauth.SealingAlgorithm,
-		Algorithm:     vault.DataKeyAlgorithm,
-		IsActive:      dataKey.IsActive,
-		CreatedAt:     createdAt,
+	return sealedTenantKeyResponse{
+		KeyID:      tenantKey.KeyID,
+		Tenant:     tenantKey.Tenant,
+		Purpose:    tenantKey.Purpose,
+		Generation: tenantKey.Generation,
+		SealedKey:  sealed,
+		Sealing:    clientauth.SealingAlgorithm,
+		Algorithm:  vault.KeyAlgorithm(tenantKey.Purpose),
+		IsActive:   tenantKey.IsActive,
+		CreatedAt:  createdAt,
 	}, nil
 }
 
@@ -340,8 +534,14 @@ func classifyServiceError(err error) serviceErrorClass {
 	switch {
 	case errors.Is(err, vault.ErrInvalidTenant):
 		return serviceErrorClass{"invalid_tenant", http.StatusBadRequest, true, ""}
+	case errors.Is(err, vault.ErrInvalidPurpose), errors.Is(err, vault.ErrPurposeNotRevealable):
+		return serviceErrorClass{"invalid_key_purpose", http.StatusBadRequest, true, ""}
 	case errors.Is(err, vault.ErrInvalidKeyID):
 		return serviceErrorClass{"invalid_key_id", http.StatusBadRequest, true, ""}
+	case errors.Is(err, vault.ErrInvalidBatchID):
+		return serviceErrorClass{"invalid_batch_id", http.StatusBadRequest, true, ""}
+	case errors.Is(err, vault.ErrSealedBatchKeyTooLarge):
+		return serviceErrorClass{"sealed_batch_key_too_large", http.StatusBadRequest, true, ""}
 	case errors.Is(err, vault.ErrBatchEmpty):
 		return serviceErrorClass{"batch_empty", http.StatusBadRequest, true, ""}
 	case errors.Is(err, vault.ErrBatchTooLarge):
@@ -350,16 +550,18 @@ func classifyServiceError(err error) serviceErrorClass {
 		return serviceErrorClass{"tenant_not_allowed_for_client_key", http.StatusForbidden, true, ""}
 	case errors.Is(err, vault.ErrReadOnlyClient):
 		return serviceErrorClass{"client_key_is_read_only", http.StatusForbidden, true, ""}
-	case errors.Is(err, vault.ErrDataKeyNotFound):
-		return serviceErrorClass{"data_key_not_found", http.StatusNotFound, true, ""}
+	case errors.Is(err, vault.ErrTenantKeyNotProvisioned):
+		return serviceErrorClass{"tenant_key_not_provisioned", http.StatusNotFound, true, ""}
+	case errors.Is(err, vault.ErrTenantKeyNotFound):
+		return serviceErrorClass{"tenant_key_not_found", http.StatusNotFound, true, ""}
 	case errors.Is(err, vault.ErrCreationRateLimited):
-		return serviceErrorClass{"data_key_creation_rate_limit_exceeded", http.StatusTooManyRequests, true, ""}
+		return serviceErrorClass{"tenant_key_creation_rate_limit_exceeded", http.StatusTooManyRequests, true, ""}
 	case errors.Is(err, vault.ErrCreationPaused):
-		return serviceErrorClass{"data_key_creation_paused", http.StatusServiceUnavailable, true, ""}
+		return serviceErrorClass{"tenant_key_creation_paused", http.StatusServiceUnavailable, true, ""}
 	case errors.Is(err, vault.ErrBackupWriteFailed):
-		return serviceErrorClass{"backup_unavailable", http.StatusServiceUnavailable, false, "the data key was not created because its backup object could not be written to the bucket; nothing changed, retry later"}
-	case errors.Is(err, vault.ErrDataKeyUnwrapFailed):
-		return serviceErrorClass{"data_key_unwrap_failed", http.StatusInternalServerError, false, "the data key could not be unwrapped with the configured master keys; check the master keys"}
+		return serviceErrorClass{"backup_unavailable", http.StatusServiceUnavailable, false, "no key was created because its backup object could not be written to the bucket; nothing changed, retry later"}
+	case errors.Is(err, vault.ErrTenantKeyUnwrapFailed):
+		return serviceErrorClass{"tenant_key_unwrap_failed", http.StatusInternalServerError, false, "a tenant key could not be unwrapped with the configured master keys; check the master keys"}
 	default:
 		return serviceErrorClass{"internal_error", http.StatusInternalServerError, false, "the vault failed to handle the request; see the vault logs for this request id"}
 	}

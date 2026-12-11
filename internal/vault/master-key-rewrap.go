@@ -14,11 +14,11 @@ type RewrapResult struct {
 	AlreadyCurrentCount int
 }
 
-func (s *Service) RewrapAllDataKeysWithCurrentMasterKey(ctx context.Context) (RewrapResult, error) {
+func (s *Service) RewrapAllTenantKeysWithCurrentMasterKey(ctx context.Context) (RewrapResult, error) {
 	s.maintenance.Lock()
 	defer s.maintenance.Unlock()
 	result := RewrapResult{CurrentMasterKeyID: s.keyring.CurrentMasterKeyID()}
-	records, err := s.store.AllDataKeys(ctx)
+	records, err := s.store.AllTenantKeys(ctx)
 	if err != nil {
 		return result, err
 	}
@@ -27,7 +27,7 @@ func (s *Service) RewrapAllDataKeysWithCurrentMasterKey(ctx context.Context) (Re
 			result.AlreadyCurrentCount++
 			continue
 		}
-		if err := s.rewrapDataKey(ctx, record); err != nil {
+		if err := s.rewrapTenantKey(ctx, record); err != nil {
 			return result, err
 		}
 		result.RewrappedCount++
@@ -35,25 +35,25 @@ func (s *Service) RewrapAllDataKeysWithCurrentMasterKey(ctx context.Context) (Re
 	return result, nil
 }
 
-func (s *Service) rewrapDataKey(ctx context.Context, record store.DataKeyRecord) error {
+func (s *Service) rewrapTenantKey(ctx context.Context, record store.TenantKeyRecord) error {
 	material, err := s.keyring.Unwrap(record.WrappedKey, record.MasterKeyID, record.WrapContext())
 	if err != nil {
-		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
+		return fmt.Errorf("rewrap tenant key %q: %w", record.KeyID, err)
 	}
 	defer clear(material)
 	rewrapped := record
 	rewrapped.WrapFormat = keywrap.WrapFormatCurrent
 	rewrapped.WrappedKey, rewrapped.MasterKeyID, err = s.keyring.Wrap(material, rewrapped.WrapContext())
 	if err != nil {
-		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
+		return fmt.Errorf("rewrap tenant key %q: %w", record.KeyID, err)
 	}
 	if err := s.backup.Put(ctx, rewrapped, true); err != nil {
-		return fmt.Errorf("rewrap data key %q: %w: %w", record.KeyID, ErrBackupWriteFailed, err)
+		return fmt.Errorf("rewrap tenant key %q: %w: %w", record.KeyID, ErrBackupWriteFailed, err)
 	}
 	caller := Caller{ClientKeyID: RewrapCommandClientKeyID}
-	if err := s.store.ReplaceWrappedKey(ctx, record, rewrapped, s.accessLogEntry(caller, ActionRewrapDataKey, OutcomeRewrapped, record.Tenant, record.KeyID)); err != nil {
-		return fmt.Errorf("rewrap data key %q: %w", record.KeyID, err)
+	if err := s.store.ReplaceWrappedKey(ctx, record, rewrapped, s.accessLogEntry(caller, ActionRewrapTenantKey, OutcomeRewrapped, record.Tenant, record.KeyID)); err != nil {
+		return fmt.Errorf("rewrap tenant key %q: %w", record.KeyID, err)
 	}
-	s.logger.Info("data key rewrapped", "key_id", record.KeyID, "tenant", record.Tenant, "previous_master_key_id", record.MasterKeyID, "previous_wrap_format", record.WrapFormat, "master_key_id", rewrapped.MasterKeyID)
+	s.logger.Info("tenant key rewrapped", "key_id", record.KeyID, "tenant", record.Tenant, "purpose", record.Purpose, "previous_master_key_id", record.MasterKeyID, "master_key_id", rewrapped.MasterKeyID)
 	return nil
 }

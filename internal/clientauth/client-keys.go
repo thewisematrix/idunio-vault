@@ -28,7 +28,7 @@ var (
 type AccessScope struct {
 	AllTenants bool
 	Tenants    []string
-	ReadOnly   bool
+	CanWrite   bool
 }
 
 func (s AccessScope) AllowsTenant(tenant string) bool {
@@ -84,7 +84,7 @@ func ParsePublicKeyLine(line string) (ed25519.PublicKey, hpke.PublicKey, error) 
 	if err != nil {
 		return nil, nil, ErrInvalidPublicKeyLine
 	}
-	if _, _, err := hpke.NewSender(sealingKey, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(sealInfo)); err != nil {
+	if _, _, err := hpke.NewSender(sealingKey, hpke.HKDFSHA256(), hpke.AES256GCM(), []byte(tenantKeySealInfo)); err != nil {
 		return nil, nil, fmt.Errorf("%w: the x25519 key cannot be used for key agreement", ErrInvalidPublicKeyLine)
 	}
 	return ed25519.PublicKey(signingBytes), sealingKey, nil

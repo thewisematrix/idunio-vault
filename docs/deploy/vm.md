@@ -11,7 +11,7 @@ and copies every write to an S3 or GCS bucket in real time. The container:
   refuses to start.
 
 Each caller authenticates with its own key pair: it signs every request with
-an Ed25519 key and receives the data key sealed to its X25519 key. The vault
+an Ed25519 key and receives each tenant key sealed to its X25519 key. The vault
 only knows the public keys, which are plain configuration.
 
 ## 0. Pin the release
@@ -61,17 +61,19 @@ caller and never in this repository, in the `.env` file or in a log. The
 public half goes into `VAULT_CLIENT_PUBLIC_KEYS`, a semicolon-separated list:
 
 ```text
-idunio=<public key>@tenant-a|tenant-b;analytics=<public key>@*:read
+app=<public key>@tenant-a|tenant-b;operator=<public key>@*:write
 ```
 
 - `id` is a short name you choose and is what the access log records.
-- After `@` come the tenants the caller may use, separated by `|`; `*` means
-  every tenant. Without `@` the caller may use every tenant.
-- The suffix `:read` makes a caller that cannot create keys.
+- After `@` (required) come the tenants the caller may use, separated by `|`;
+  `*` means every tenant.
+- Without a suffix the caller is read-only: it reads keys and never creates
+  one. The suffix `:write` is for the operator key that provisions tenants and
+  rotates keys with `idunio-vault admin`; do not give it to applications.
 - Several entries allow replacing the key of a caller without downtime.
 
 Public keys are not secrets. Keep the master key in your password manager or
-secret manager. Losing it means losing every data key: the backups are useless
+secret manager. Losing it means losing every tenant key: the backups are useless
 without it.
 
 ## 3. Write the secrets, the certificate and the environment file
@@ -122,7 +124,7 @@ Edit `.env`:
 ```dotenv
 VAULT_IMAGE=ghcr.io/thewisematrix/idunio-vault@sha256:<digest>
 VAULT_MASTER_KEYS_FILE=/etc/idunio-vault/secrets/master-keys
-VAULT_CLIENT_PUBLIC_KEYS=idunio=<public key>@*
+VAULT_CLIENT_PUBLIC_KEYS=app=<public key>@*;operator=<public key>@*:write
 VAULT_LISTEN_ADDR=:8080
 VAULT_DATA_DIR=/data
 VAULT_BACKUP_URL=<s3://bucket/prefix or gs://bucket/prefix>
@@ -137,7 +139,7 @@ AWS_SECRET_ACCESS_KEY=<secret access key>
 |---|---|---|
 | `VAULT_MASTER_KEYS_FILE` | one of the two | file with the comma-separated `id:key-base64` list (32 bytes each); the first is the current key |
 | `VAULT_MASTER_KEYS` | one of the two | the same list as an environment variable. The deployment files use the file form only. |
-| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2:read`; public keys, not secrets |
+| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:write]`; public keys, not secrets |
 | `VAULT_CLIENT_PUBLIC_KEYS_FILE` | one of the two | file with the same list |
 | `VAULT_LISTEN_ADDR` | no, `:8080` | HTTP listen address |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes | certificate chain and private key; without them the vault refuses to start |
@@ -149,6 +151,7 @@ AWS_SECRET_ACCESS_KEY=<secret access key>
 | `VAULT_BACKUP_REQUEST_TIMEOUT` | no, `10s` | deadline of every call to the bucket |
 | `VAULT_RATE_LIMIT_PER_SECOND` | no, `50` | requests per second and per caller key; above it the vault answers 429 |
 | `VAULT_ACCESS_LOG_RETENTION_DAYS` | no, `400` | how long the access log is kept |
+| `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` | no, `5m` | how often the hash of the newest access log entry is written to the bucket (10s to 24h) |
 
 Leave out the optional variables you do not use. Do not set them to an empty
 value.

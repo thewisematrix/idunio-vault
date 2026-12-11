@@ -57,8 +57,10 @@ Keep the master key value in your password manager too: it is the only copy
 outside Google Cloud.
 
 Callers are not secrets. `client_public_keys` holds the public key of each
-caller (`id=<public key>@tenant-a|tenant-b:read`, separated by `;`) and goes
-into the tfvars file like any other setting. Generate a caller key pair with
+caller (`id=<public key>@tenant-a|tenant-b`, separated by `;`) and goes
+into the tfvars file like any other setting. Entries are read-only; only the
+operator key that provisions tenants and rotates keys (`idunio-vault admin`)
+ends in `:write`. Generate a caller key pair with
 `idunio-vault generate-client-key` and keep the private half with the caller.
 
 ## 2. Pick the image name and the image digest
@@ -161,6 +163,7 @@ public keys and limits only, never the master key.
 | `boot_disk_size_gb` | required | boot disk size |
 | `rate_limit_per_second` | `50` | `VAULT_RATE_LIMIT_PER_SECOND` |
 | `access_log_retention_days` | `400` | `VAULT_ACCESS_LOG_RETENTION_DAYS` |
+| `access_log_anchor_interval` | `5m` | `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` |
 | `backup_request_timeout` | `10s` | `VAULT_BACKUP_REQUEST_TIMEOUT` |
 | `container_memory_limit` | `1g` | memory limit passed to `docker run` |
 
@@ -180,7 +183,7 @@ account permissions come from IAM only because the instance uses the
 ## Master key rotation and the bucket
 
 A rotation rewraps the current objects, but the archived generations keep the
-data keys wrapped by the retired master key. They are deleted when
+tenant keys wrapped by the retired master key. They are deleted when
 `noncurrent_version_expiration_days` pass and stay recoverable through soft
 delete for `soft_delete_retention_days` after that. Until both windows are
 over, anyone who can read the bucket and knows the retired key can unwrap

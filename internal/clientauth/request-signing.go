@@ -32,6 +32,7 @@ var (
 	ErrUnknownClientKey        = errors.New("client key id is not configured")
 	ErrInvalidSignature        = errors.New("request signature does not verify")
 	ErrTimestampOutOfRange     = errors.New("request timestamp is outside the allowed clock skew")
+	ErrTimestampBeforeStart    = errors.New("request timestamp is earlier than the start of the vault process")
 	ErrNonceReused             = errors.New("request nonce was already used")
 	ErrNonceCacheFull          = errors.New("too many recent requests to track their nonces")
 )
@@ -94,13 +95,14 @@ func NewClientKeySet(clientKeys []ClientKey) *ClientKeySet {
 }
 
 type Verifier struct {
-	keys   atomic.Pointer[ClientKeySet]
-	nonces *nonceCache
-	now    func() time.Time
+	keys      atomic.Pointer[ClientKeySet]
+	nonces    *nonceCache
+	now       func() time.Time
+	startedAt time.Time
 }
 
-func NewVerifier(clientKeys []ClientKey, now func() time.Time) *Verifier {
-	verifier := &Verifier{nonces: newNonceCache(defaultNonceCapacity), now: now}
+func NewVerifier(clientKeys []ClientKey, now func() time.Time, startedAt time.Time) *Verifier {
+	verifier := &Verifier{nonces: newNonceCache(defaultNonceCapacity), now: now, startedAt: startedAt}
 	verifier.keys.Store(NewClientKeySet(clientKeys))
 	return verifier
 }
@@ -138,6 +140,9 @@ func (v *Verifier) Verify(request SignedRequest) (ClientKey, error) {
 	now := v.now()
 	if timestamp.Before(now.Add(-MaxClockSkew)) || timestamp.After(now.Add(MaxClockSkew)) {
 		return ClientKey{}, ErrTimestampOutOfRange
+	}
+	if timestamp.Before(v.startedAt) {
+		return ClientKey{}, ErrTimestampBeforeStart
 	}
 	if err := v.nonces.remember(request.ClientKeyID+"\x00"+request.Nonce, now); err != nil {
 		return ClientKey{}, err
