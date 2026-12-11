@@ -46,7 +46,7 @@ func TestUnwrapRejectsAlteredContext(t *testing.T) {
 	cases := map[string]func() ([]byte, error){
 		"other tenant": func() ([]byte, error) { return keyring.Unwrap(wrapped, masterKeyID, "dk_one", "globex") },
 		"other key id": func() ([]byte, error) { return keyring.Unwrap(wrapped, masterKeyID, "dk_two", "acme") },
-		"truncated": func() ([]byte, error) { return keyring.Unwrap(wrapped[:10], masterKeyID, "dk_one", "acme") },
+		"truncated":    func() ([]byte, error) { return keyring.Unwrap(wrapped[:10], masterKeyID, "dk_one", "acme") },
 		"tampered": func() ([]byte, error) {
 			tampered := bytes.Clone(wrapped)
 			tampered[len(tampered)-1] ^= 0xff
