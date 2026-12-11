@@ -1,0 +1,38 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "automerge": false,
+  "commitMessagePrefix": "fix(deps):",
+  "minimumReleaseAge": "3 days",
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "labels": ["security"],
+    "schedule": "at any time",
+    "additionalBranchPrefix": "security/",
+    "automerge": false
+  },
+  "terraform": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "Tidy go.mod and go.sum after Go dependency updates",
+      "matchManagers": ["gomod"],
+      "postUpdateOptions": ["gomodTidy"]
+    },
+    {
+      "description": "Group minor and patch updates in one weekly pull request",
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "minor and patch updates",
+      "schedule": ["weekly"],
+      "group": {
+        "sort": "alphabetically"
+      }
+    }
+  ]
+}
