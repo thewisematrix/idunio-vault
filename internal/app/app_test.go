@@ -88,7 +88,14 @@ func TestRestartRefusesRequestsSignedBeforeTheNewProcessStarted(t *testing.T) {
 	if err != nil || first.status != http.StatusNotFound {
 		t.Fatalf("first signed request: %d %v", first.status, err)
 	}
+	signedAt, err := time.Parse(time.RFC3339, headers.Timestamp)
+	if err != nil {
+		t.Fatalf("parse the signed timestamp: %v", err)
+	}
 	tv.stop()
+	for !time.Now().After(signedAt) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	tv.start()
 	replay, _, err := tv.send("app", http.MethodGet, path, nil, requestTweaks{reuse: &headers})
 	if err != nil {
