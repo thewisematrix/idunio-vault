@@ -220,6 +220,7 @@ jobs:
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+            ${{ env.IMAGE }}:v${{ needs.version.outputs.version }}
             ${{ env.IMAGE }}:${{ needs.version.outputs.channel }}
           provenance: mode=max
           sbom: true
