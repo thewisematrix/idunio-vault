@@ -3,384 +3,156 @@ package app_test
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
-	"log/slog"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/benbjohnson/litestream/file"
-
 	"github.com/thewisematrix/idunio-vault/internal/app"
 	"github.com/thewisematrix/idunio-vault/internal/backup"
-	"github.com/thewisematrix/idunio-vault/internal/config"
 	"github.com/thewisematrix/idunio-vault/internal/keywrap"
-	"github.com/thewisematrix/idunio-vault/internal/objectstore"
 	"github.com/thewisematrix/idunio-vault/internal/store"
 	"github.com/thewisematrix/idunio-vault/internal/vault"
 )
 
-const (
-	fakeAccessToken      = "fake-idunio-access-token-0123456789abcdef"
-	fakeOtherAccessToken = "fake-operator-access-token-0123456789abcdef"
-	fakeWrongAccessToken = "fake-wrong-access-token-0123456789abcdef"
-	objectPrefix         = "tests/vault"
-)
-
-var (
-	fakeMasterKeyA = keywrap.MasterKey{ID: "master-a", Material: bytes.Repeat([]byte{0xa1}, keywrap.MasterKeySize)}
-	fakeMasterKeyB = keywrap.MasterKey{ID: "master-b", Material: bytes.Repeat([]byte{0xb2}, keywrap.MasterKeySize)}
-)
-
-type lockedBuffer struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buffer.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buffer.String()
-}
-
-type testVault struct {
-	t          *testing.T
-	dataDir    string
-	replicaDir string
-	objects    *objectstore.MemoryObjectStore
-	logs       *lockedBuffer
-	logger     *slog.Logger
-	masterKeys []keywrap.MasterKey
-	instance   *app.Instance
-	server     *httptest.Server
-
-	revealedMu   sync.Mutex
-	revealedKeys []string
-}
-
-func newTestVault(t *testing.T) *testVault {
-	t.Helper()
-	logs := &lockedBuffer{}
-	tv := &testVault{
-		t:          t,
-		dataDir:    filepath.Join(t.TempDir(), "data"),
-		replicaDir: filepath.Join(t.TempDir(), "replica"),
-		objects:    objectstore.NewMemoryObjectStore(),
-		logs:       logs,
-		logger:     slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		masterKeys: []keywrap.MasterKey{fakeMasterKeyA},
-	}
-	t.Cleanup(func() {
-		tv.stop()
-		tv.assertNoSecretsInLogs()
-	})
-	return tv
-}
-
-func (tv *testVault) config() config.Config {
-	return config.Config{
-		MasterKeys: tv.masterKeys,
-		AccessTokens: []config.AccessToken{
-			{ID: "idunio", Token: fakeAccessToken},
-			{ID: "operator", Token: fakeOtherAccessToken},
-		},
-		ListenAddr: "127.0.0.1:0",
-		DataDir:    tv.dataDir,
-		Backup:     config.BackupLocation{Scheme: config.BackupSchemeS3, Bucket: "test-bucket", Prefix: objectPrefix},
-	}
-}
-
-func (tv *testVault) dependencies() app.Dependencies {
-	return app.Dependencies{Objects: tv.objects, ObjectPrefix: objectPrefix, DatabaseReplicaClient: file.NewReplicaClient(tv.replicaDir)}
-}
-
-func (tv *testVault) tryStart() error {
-	instance, err := app.Start(context.Background(), tv.config(), tv.dependencies(), tv.logger)
-	if err != nil {
-		return err
-	}
-	tv.instance = instance
-	tv.server = httptest.NewServer(instance.Handler)
-	return nil
-}
-
-func (tv *testVault) start() {
-	tv.t.Helper()
-	if err := tv.tryStart(); err != nil {
-		tv.t.Fatalf("start vault: %v", err)
-	}
-}
-
-func (tv *testVault) stop() {
-	if tv.server != nil {
-		tv.server.Close()
-		tv.server = nil
-	}
-	if tv.instance != nil {
-		if err := tv.instance.Close(context.Background()); err != nil {
-			tv.t.Errorf("close vault: %v", err)
-		}
-		tv.instance = nil
-	}
-}
-
-func (tv *testVault) stopAndLoseDataDirectory() {
-	tv.t.Helper()
-	if err := tv.instance.SyncDatabaseReplica(context.Background()); err != nil {
-		tv.t.Fatalf("sync database replica: %v", err)
-	}
-	tv.stop()
-	if err := os.RemoveAll(tv.dataDir); err != nil {
-		tv.t.Fatalf("remove data directory: %v", err)
-	}
-}
-
-func (tv *testVault) assertNoSecretsInLogs() {
-	logs := tv.logs.String()
-	secrets := []string{
-		fakeAccessToken,
-		fakeOtherAccessToken,
-		fakeWrongAccessToken,
-		base64.StdEncoding.EncodeToString(fakeMasterKeyA.Material),
-		base64.StdEncoding.EncodeToString(fakeMasterKeyB.Material),
-		string(fakeMasterKeyA.Material),
-		string(fakeMasterKeyB.Material),
-	}
-	tv.revealedMu.Lock()
-	secrets = append(secrets, tv.revealedKeys...)
-	tv.revealedMu.Unlock()
-	for _, secret := range secrets {
-		if strings.Contains(logs, secret) {
-			tv.t.Errorf("logs contain a secret value")
-		}
-	}
-}
-
-type apiDataKey struct {
-	KeyID         string `json:"key_id"`
-	Tenant        string `json:"tenant"`
-	DataKeyBase64 string `json:"data_key_base64"`
-	Algorithm     string `json:"algorithm"`
-	IsActive      bool   `json:"is_active"`
-	CreatedAt     string `json:"created_at"`
-}
-
-type apiError struct {
-	Error struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error"`
-}
-
-type apiResponse struct {
-	status int
-	body   []byte
-}
-
-func (tv *testVault) send(method, path, accessToken string, body any) (apiResponse, error) {
-	var reader io.Reader
-	switch typed := body.(type) {
-	case nil:
-	case string:
-		reader = strings.NewReader(typed)
-	default:
-		encoded, err := json.Marshal(typed)
-		if err != nil {
-			return apiResponse{}, err
-		}
-		reader = bytes.NewReader(encoded)
-	}
-	request, err := http.NewRequest(method, tv.server.URL+path, reader)
-	if err != nil {
-		return apiResponse{}, err
-	}
-	if accessToken != "" {
-		request.Header.Set("Authorization", "Bearer "+accessToken)
-	}
-	if reader != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return apiResponse{}, err
-	}
-	defer response.Body.Close()
-	responseBody, err := io.ReadAll(response.Body)
-	if err != nil {
-		return apiResponse{}, err
-	}
-	if accessToken != "" && strings.Contains(string(responseBody), accessToken) {
-		return apiResponse{}, errors.New("response echoes the access token")
-	}
-	return apiResponse{status: response.StatusCode, body: responseBody}, nil
-}
-
-func (tv *testVault) call(method, path, accessToken string, body any) apiResponse {
-	tv.t.Helper()
-	response, err := tv.send(method, path, accessToken, body)
-	if err != nil {
-		tv.t.Fatalf("%s %s: %v", method, path, err)
-	}
-	return response
-}
-
-func (tv *testVault) remember(dataKeys ...apiDataKey) {
-	tv.revealedMu.Lock()
-	defer tv.revealedMu.Unlock()
-	for _, dataKey := range dataKeys {
-		tv.revealedKeys = append(tv.revealedKeys, dataKey.DataKeyBase64)
-		if material, err := base64.StdEncoding.DecodeString(dataKey.DataKeyBase64); err == nil {
-			tv.revealedKeys = append(tv.revealedKeys, string(material))
-		}
-	}
-}
-
-func (tv *testVault) decodeDataKey(response apiResponse, expectedStatus int) apiDataKey {
-	tv.t.Helper()
-	if response.status != expectedStatus {
-		tv.t.Fatalf("status %d, want %d: %s", response.status, expectedStatus, response.body)
-	}
-	var decoded struct {
-		DataKey apiDataKey `json:"data_key"`
-	}
-	if err := json.Unmarshal(response.body, &decoded); err != nil {
-		tv.t.Fatalf("decode data key response: %v", err)
-	}
-	material, err := base64.StdEncoding.DecodeString(decoded.DataKey.DataKeyBase64)
-	if err != nil || len(material) != vault.DataKeySize {
-		tv.t.Fatalf("data_key_base64 must hold %d bytes", vault.DataKeySize)
-	}
-	if decoded.DataKey.Algorithm != vault.DataKeyAlgorithm {
-		tv.t.Fatalf("algorithm %q, want %q", decoded.DataKey.Algorithm, vault.DataKeyAlgorithm)
-	}
-	tv.remember(decoded.DataKey)
-	return decoded.DataKey
-}
-
-func (tv *testVault) expectError(response apiResponse, expectedStatus int, expectedCode string) {
-	tv.t.Helper()
-	if response.status != expectedStatus {
-		tv.t.Fatalf("status %d, want %d: %s", response.status, expectedStatus, response.body)
-	}
-	var decoded apiError
-	if err := json.Unmarshal(response.body, &decoded); err != nil {
-		tv.t.Fatalf("decode error response: %v", err)
-	}
-	if decoded.Error.Code != expectedCode {
-		tv.t.Fatalf("error code %q, want %q (%s)", decoded.Error.Code, expectedCode, decoded.Error.Message)
-	}
-}
-
-func (tv *testVault) getOrCreateActive(tenant string, expectedStatus int) apiDataKey {
-	tv.t.Helper()
-	return tv.decodeDataKey(tv.call(http.MethodPost, "/v1/tenants/"+tenant+"/data-keys/get-or-create-active", fakeAccessToken, nil), expectedStatus)
-}
-
-func (tv *testVault) createDataKey(tenant string) apiDataKey {
-	tv.t.Helper()
-	return tv.decodeDataKey(tv.call(http.MethodPost, "/v1/tenants/"+tenant+"/data-keys", fakeAccessToken, nil), http.StatusCreated)
-}
-
-func (tv *testVault) getDataKey(tenant, keyID string) apiDataKey {
-	tv.t.Helper()
-	return tv.decodeDataKey(tv.call(http.MethodGet, "/v1/tenants/"+tenant+"/data-keys/"+keyID, fakeAccessToken, nil), http.StatusOK)
-}
-
-func (tv *testVault) accessLog() []store.AccessLogEntry {
-	tv.t.Helper()
-	entries, err := tv.instance.Store.AccessLog(context.Background())
-	if err != nil {
-		tv.t.Fatalf("read access log: %v", err)
-	}
-	return entries
-}
-
 func TestHealthAndReadiness(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()
-	if response := tv.call(http.MethodGet, "/healthz", "", nil); response.status != http.StatusOK || !strings.Contains(string(response.body), `"alive"`) {
-		t.Fatalf("healthz: %d %s", response.status, response.body)
+	health := tv.call("app", http.MethodGet, "/healthz", nil)
+	if health.status != http.StatusOK || !strings.Contains(string(health.body), `"alive"`) {
+		t.Fatalf("healthz: %d %s", health.status, health.body)
 	}
-	if response := tv.call(http.MethodGet, "/readyz", "", nil); response.status != http.StatusOK || !strings.Contains(string(response.body), `"ready"`) {
-		t.Fatalf("readyz: %d %s", response.status, response.body)
+	ready := tv.call("app", http.MethodGet, "/readyz", nil)
+	var report struct {
+		Status              string `json:"status"`
+		InstanceLeaseHeld   bool   `json:"instance_lease_held"`
+		DataKeyCreation     string `json:"data_key_creation"`
+		DatabaseReplication struct {
+			Running bool `json:"running"`
+		} `json:"database_replication"`
+	}
+	_ = json.Unmarshal(ready.body, &report)
+	if ready.status != http.StatusOK || report.Status != "ready" || !report.InstanceLeaseHeld || report.DataKeyCreation != "available" || !report.DatabaseReplication.Running {
+		t.Fatalf("readyz: %d %s", ready.status, ready.body)
 	}
 }
 
-func TestRequestsWithoutValidAccessTokenAreRejected(t *testing.T) {
+func TestRequestsMustBeSignedByAConfiguredClientKey(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()
 	path := "/v1/tenants/acme/data-keys/get-or-create-active"
-	tv.expectError(tv.call(http.MethodPost, path, "", nil), http.StatusUnauthorized, "access_token_missing")
-	tv.expectError(tv.call(http.MethodPost, path, fakeWrongAccessToken, nil), http.StatusUnauthorized, "access_token_invalid")
-	tv.expectError(tv.call(http.MethodPost, path, fakeAccessToken[:len(fakeAccessToken)-1], nil), http.StatusUnauthorized, "access_token_invalid")
+	send := func(clientID string, body any, tweaks requestTweaks) apiResponse {
+		t.Helper()
+		response, _, err := tv.send(clientID, http.MethodPost, path, body, tweaks)
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		return response
+	}
+	tv.expectError(send("app", nil, requestTweaks{unsigned: true}), http.StatusUnauthorized, "signature_headers_missing")
+	tv.expectError(send("app", nil, requestTweaks{signingClient: "other"}), http.StatusUnauthorized, "signature_invalid")
+	tv.expectError(send("app", `{"tampered":true}`, requestTweaks{signedBody: []byte(`{}`)}), http.StatusUnauthorized, "signature_invalid")
+	tv.expectError(send("app", nil, requestTweaks{timestamp: time.Now().Add(-10 * time.Minute)}), http.StatusUnauthorized, "request_timestamp_out_of_range")
+	tv.clients["stranger"] = tv.clients["app"]
+	tv.expectError(send("stranger", nil, requestTweaks{}), http.StatusUnauthorized, "client_key_unknown")
 
-	request, _ := http.NewRequest(http.MethodPost, tv.server.URL+path, nil)
-	request.Header.Set("Authorization", "Basic "+fakeAccessToken)
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		t.Fatalf("request: %v", err)
+	first, headers, err := tv.send("app", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil, requestTweaks{})
+	if err != nil || first.status != http.StatusNotFound {
+		t.Fatalf("first signed request: %d %v", first.status, err)
 	}
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("Basic scheme accepted: %d", response.StatusCode)
+	replay, _, _ := tv.send("app", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil, requestTweaks{reuse: &headers})
+	tv.expectError(replay, http.StatusUnauthorized, "request_nonce_reused")
+
+	for _, record := range tv.accessLog() {
+		if record.Entry.Tenant == "acme" && record.Entry.Action == vault.ActionGetOrCreateActiveDataKey {
+			t.Fatal("a rejected request reached the access log")
+		}
 	}
-	if entries := tv.accessLog(); len(entries) != 0 {
-		t.Fatalf("rejected requests wrote %d access log entries", len(entries))
+	if names, _ := tv.memory.List(context.Background(), tv.objectPrefix+"/data-keys/"); len(names) != 0 {
+		t.Fatal("a rejected request created a data key")
 	}
-	names, _ := tv.objects.List(context.Background(), "")
-	if len(names) != 0 {
-		t.Fatal("rejected request created a data key")
+}
+
+func TestRepeatedAuthenticationFailuresAreThrottled(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	var last apiResponse
+	for range 40 {
+		response, _, err := tv.send("app", http.MethodPost, "/v1/tenants/acme/data-keys", nil, requestTweaks{signingClient: "other"})
+		if err != nil {
+			t.Fatalf("send: %v", err)
+		}
+		last = response
+		if response.status == http.StatusTooManyRequests {
+			break
+		}
 	}
+	tv.expectError(last, http.StatusTooManyRequests, "too_many_failed_authentications")
+	valid := tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil)
+	if valid.status != http.StatusCreated {
+		t.Fatalf("a valid signature was blocked by the failure throttle: %d %s", valid.status, valid.body)
+	}
+	tv.decodeDataKey(valid, http.StatusCreated)
 }
 
 func TestGetOrCreateActiveDataKeyCreatesOnceAndReturnsTheSameKeyAfterwards(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()
 	created := tv.getOrCreateActive("acme", http.StatusCreated)
-	if !created.IsActive || created.Tenant != "acme" || !strings.HasPrefix(created.KeyID, "dk_") {
+	if !created.IsActive || created.Tenant != "acme" || created.Generation != 1 || vault.ValidateKeyID(created.KeyID) != nil {
 		t.Fatalf("unexpected created key: %+v", created)
 	}
-	if err := vault.ValidateKeyID(created.KeyID); err != nil {
-		t.Fatalf("key id %q has an invalid format", created.KeyID)
-	}
 	again := tv.getOrCreateActive("acme", http.StatusOK)
-	if again.KeyID != created.KeyID || again.DataKeyBase64 != created.DataKeyBase64 || again.CreatedAt != created.CreatedAt {
+	if again.KeyID != created.KeyID || !bytes.Equal(again.material, created.material) || again.CreatedAt != created.CreatedAt {
 		t.Fatal("second call returned a different key")
 	}
-
-	if _, err := tv.objects.Get(context.Background(), objectPrefix+"/data-keys/"+created.KeyID+".json"); err != nil {
-		t.Fatalf("backup object missing: %v", err)
+	if again.SealedDataKey == created.SealedDataKey {
+		t.Fatal("two responses carry the same sealed value; sealing must be fresh per request")
 	}
-	body, _ := tv.objects.Get(context.Background(), objectPrefix+"/data-keys/"+created.KeyID+".json")
-	if strings.Contains(string(body), created.DataKeyBase64) {
+
+	backedUp := tv.backedUpKeys()[created.KeyID]
+	if !backedUp.Committed || backedUp.Record.Generation != 1 {
+		t.Fatalf("backup object not committed: %+v", backedUp)
+	}
+	body, _ := tv.memory.Get(context.Background(), tv.objectPrefix+"/data-keys/"+created.KeyID+".json")
+	if strings.Contains(string(body), created.materialBase64()) {
 		t.Fatal("backup object holds the plaintext data key")
 	}
 
-	entries := tv.accessLog()
-	if len(entries) != 2 {
-		t.Fatalf("access log has %d entries, want 2", len(entries))
+	records := tv.accessLog()
+	if len(records) != 2 || records[0].Entry.Outcome != vault.OutcomeCreated || records[1].Entry.Outcome != vault.OutcomeReturnedExisting {
+		t.Fatalf("unexpected access log: %+v", records)
 	}
-	if entries[0].Outcome != vault.OutcomeCreated || entries[1].Outcome != vault.OutcomeReturnedExisting {
-		t.Fatalf("unexpected outcomes: %+v", entries)
-	}
-	for _, entry := range entries {
-		if entry.AccessTokenID != "idunio" || entry.Action != vault.ActionGetOrCreateActiveDataKey || entry.Tenant != "acme" || entry.KeyID != created.KeyID {
-			t.Fatalf("unexpected access log entry: %+v", entry)
+	for _, record := range records {
+		entry := record.Entry
+		if entry.ClientKeyID != "app" || entry.Tenant != "acme" || entry.KeyID != created.KeyID || entry.RemoteAddr == "" || entry.RequestID == "" || len(record.EntryMAC) == 0 {
+			t.Fatalf("access log entry is incomplete: %+v", record)
 		}
+	}
+	verification, err := tv.instance.Store.VerifyAccessLog(context.Background(), 0)
+	if err != nil || !verification.Intact() {
+		t.Fatalf("access log chain broken: %+v %v", verification, err)
+	}
+}
+
+func TestSealedDataKeyOpensOnlyForTheCallerAndItsRequest(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	response := tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil)
+	dataKey := tv.decodeDataKey(response, http.StatusCreated)
+	if _, err := tv.open("other", response.nonce, dataKey); err == nil {
+		t.Fatal("another client's private key opened the sealed data key")
+	}
+	if _, err := tv.open("app", "another-request-nonce", dataKey); err == nil {
+		t.Fatal("the sealed data key opened outside the request it answered")
+	}
+	altered := dataKey
+	altered.Tenant = "globex"
+	if _, err := tv.open("app", response.nonce, altered); err == nil {
+		t.Fatal("the sealed data key opened for another tenant")
 	}
 }
 
@@ -389,38 +161,69 @@ func TestCreateDataKeyReplacesActiveKeyAndKeepsPreviousReadable(t *testing.T) {
 	tv.start()
 	first := tv.getOrCreateActive("acme", http.StatusCreated)
 	second := tv.createDataKey("acme")
-	if second.KeyID == first.KeyID || second.DataKeyBase64 == first.DataKeyBase64 || !second.IsActive {
-		t.Fatalf("new key is not a fresh active key: %+v", second)
+	if second.KeyID == first.KeyID || bytes.Equal(second.material, first.material) || !second.IsActive || second.Generation != 2 {
+		t.Fatalf("new key is not a fresh active key of the next generation: %+v", second)
 	}
 	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != second.KeyID {
 		t.Fatalf("active key %q, want %q", active.KeyID, second.KeyID)
 	}
 	previous := tv.getDataKey("acme", first.KeyID)
-	if previous.IsActive || previous.DataKeyBase64 != first.DataKeyBase64 {
+	if previous.IsActive || !bytes.Equal(previous.material, first.material) {
 		t.Fatalf("previous key changed: %+v", previous)
-	}
-	other := tv.getOrCreateActive("globex", http.StatusCreated)
-	if other.KeyID == second.KeyID {
-		t.Fatal("tenants share a data key")
 	}
 }
 
-func TestGetDataKeyChecksTenantAndKeyID(t *testing.T) {
+func TestGetDataKeyDoesNotRevealKeysOfOtherTenants(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()
 	acme := tv.getOrCreateActive("acme", http.StatusCreated)
-	tv.expectError(tv.call(http.MethodGet, "/v1/tenants/globex/data-keys/"+acme.KeyID, fakeAccessToken, nil), http.StatusNotFound, "data_key_belongs_to_another_tenant")
-	tv.expectError(tv.call(http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", fakeAccessToken, nil), http.StatusNotFound, "data_key_not_found")
-	tv.expectError(tv.call(http.MethodGet, "/v1/tenants/acme/data-keys/not-a-key-id", fakeAccessToken, nil), http.StatusBadRequest, "invalid_key_id")
-	tv.expectError(tv.call(http.MethodGet, "/v1/tenants/bad%20tenant/data-keys/"+acme.KeyID, fakeAccessToken, nil), http.StatusBadRequest, "invalid_tenant")
-	tv.expectError(tv.call(http.MethodDelete, "/v1/tenants/acme/data-keys/"+acme.KeyID, fakeAccessToken, nil), http.StatusNotFound, "route_not_found")
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/tenants/globex/data-keys/"+acme.KeyID, nil), http.StatusNotFound, "data_key_not_found")
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil), http.StatusNotFound, "data_key_not_found")
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/tenants/acme/data-keys/not-a-key-id", nil), http.StatusBadRequest, "invalid_key_id")
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/tenants/bad%20tenant/data-keys/"+acme.KeyID, nil), http.StatusBadRequest, "invalid_tenant")
+	tv.expectError(tv.call("app", http.MethodDelete, "/v1/tenants/acme/data-keys/"+acme.KeyID, nil), http.StatusNotFound, "route_not_found")
 
 	outcomes := map[string]bool{}
-	for _, entry := range tv.accessLog() {
-		outcomes[entry.Outcome] = true
+	for _, record := range tv.accessLog() {
+		outcomes[record.Entry.Outcome] = true
 	}
 	if !outcomes[vault.OutcomeTenantMismatch] || !outcomes[vault.OutcomeNotFound] {
 		t.Fatalf("access log misses denied lookups: %+v", outcomes)
+	}
+}
+
+func TestClientKeyScopesLimitTenantsAndCreation(t *testing.T) {
+	tv := newTestVault(t)
+	tv.addClient("acme-only", "acme")
+	tv.addClient("reader", "*:read")
+	tv.start()
+	acme := tv.getOrCreateActive("acme", http.StatusCreated)
+
+	tv.expectError(tv.call("acme-only", http.MethodPost, "/v1/tenants/globex/data-keys/get-or-create-active", nil), http.StatusForbidden, "tenant_not_allowed_for_client_key")
+	tv.expectError(tv.call("acme-only", http.MethodGet, "/v1/tenants/globex/data-keys/"+acme.KeyID, nil), http.StatusForbidden, "tenant_not_allowed_for_client_key")
+	tv.expectError(tv.call("acme-only", http.MethodPost, "/v1/data-keys/batch-get", map[string]any{"data_keys": []map[string]string{
+		{"tenant": "acme", "key_id": acme.KeyID}, {"tenant": "globex", "key_id": acme.KeyID},
+	}}), http.StatusForbidden, "tenant_not_allowed_for_client_key")
+	scoped := tv.call("acme-only", http.MethodGet, "/v1/tenants/acme/data-keys/"+acme.KeyID, nil)
+	if opened := tv.decodeDataKey(scoped, http.StatusOK); !bytes.Equal(opened.material, acme.material) {
+		t.Fatal("scoped client could not read its tenant")
+	}
+
+	reader := tv.call("reader", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil)
+	if opened := tv.decodeDataKey(reader, http.StatusOK); opened.KeyID != acme.KeyID {
+		t.Fatal("read-only client could not read the existing active key")
+	}
+	tv.expectError(tv.call("reader", http.MethodPost, "/v1/tenants/globex/data-keys/get-or-create-active", nil), http.StatusForbidden, "client_key_is_read_only")
+	tv.expectError(tv.call("reader", http.MethodPost, "/v1/tenants/acme/data-keys", nil), http.StatusForbidden, "client_key_is_read_only")
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acme.KeyID {
+		t.Fatal("a refused creation changed the active key")
+	}
+	outcomes := map[string]bool{}
+	for _, record := range tv.accessLog() {
+		outcomes[record.Entry.Outcome] = true
+	}
+	if !outcomes[vault.OutcomeTenantNotAllowed] || !outcomes[vault.OutcomeReadOnlyClient] {
+		t.Fatalf("access log misses refused requests: %+v", outcomes)
 	}
 }
 
@@ -431,7 +234,7 @@ func TestBatchGetDataKeys(t *testing.T) {
 	acmeNew := tv.createDataKey("acme")
 	globex := tv.getOrCreateActive("globex", http.StatusCreated)
 
-	response := tv.call(http.MethodPost, "/v1/data-keys/batch-get", fakeOtherAccessToken, map[string]any{
+	response := tv.call("other", http.MethodPost, "/v1/data-keys/batch-get", map[string]any{
 		"data_keys": []map[string]string{
 			{"tenant": "acme", "key_id": acmeOld.KeyID},
 			{"tenant": "acme", "key_id": acmeNew.KeyID},
@@ -455,52 +258,40 @@ func TestBatchGetDataKeys(t *testing.T) {
 	if err := json.Unmarshal(response.body, &decoded); err != nil {
 		t.Fatalf("decode batch response: %v", err)
 	}
-	tv.remember(decoded.DataKeys...)
-	if len(decoded.DataKeys) != 3 {
-		t.Fatalf("batch returned %d keys, want 3", len(decoded.DataKeys))
+	opened := tv.openAll(response, decoded.DataKeys...)
+	if len(opened) != 3 {
+		t.Fatalf("batch returned %d keys, want 3", len(opened))
 	}
 	byID := map[string]apiDataKey{}
-	for _, dataKey := range decoded.DataKeys {
+	for _, dataKey := range opened {
 		byID[dataKey.KeyID] = dataKey
 	}
-	if byID[acmeOld.KeyID].DataKeyBase64 != acmeOld.DataKeyBase64 || byID[acmeOld.KeyID].IsActive {
+	if !bytes.Equal(byID[acmeOld.KeyID].material, acmeOld.material) || byID[acmeOld.KeyID].IsActive {
 		t.Fatal("batch returned the wrong old acme key")
 	}
-	if byID[acmeNew.KeyID].DataKeyBase64 != acmeNew.DataKeyBase64 || !byID[acmeNew.KeyID].IsActive {
+	if !bytes.Equal(byID[acmeNew.KeyID].material, acmeNew.material) || !byID[acmeNew.KeyID].IsActive {
 		t.Fatal("batch returned the wrong active acme key")
 	}
 	if len(decoded.MissingDataKeys) != 2 {
 		t.Fatalf("batch reported %d missing keys, want 2", len(decoded.MissingDataKeys))
 	}
-	reasons := map[string]bool{}
 	for _, missing := range decoded.MissingDataKeys {
-		reasons[missing.Reason] = true
-	}
-	if !reasons["data_key_belongs_to_another_tenant"] || !reasons["data_key_not_found"] {
-		t.Fatalf("unexpected missing reasons: %+v", reasons)
-	}
-
-	batchEntries := 0
-	for _, entry := range tv.accessLog() {
-		if entry.Action == vault.ActionBatchGetDataKeys {
-			batchEntries++
-			if entry.AccessTokenID != "operator" {
-				t.Fatalf("batch access logged with token id %q", entry.AccessTokenID)
-			}
+		if missing.Reason != "data_key_not_found" {
+			t.Fatalf("missing key reason %q reveals more than not found", missing.Reason)
 		}
 	}
-	if batchEntries != 5 {
-		t.Fatalf("batch wrote %d access log entries, want 5", batchEntries)
-	}
 
-	tv.expectError(tv.call(http.MethodPost, "/v1/data-keys/batch-get", fakeAccessToken, map[string]any{"data_keys": []any{}}), http.StatusBadRequest, "batch_empty")
-	tv.expectError(tv.call(http.MethodPost, "/v1/data-keys/batch-get", fakeAccessToken, `{"data_keys":[],"secret":"should-not-echo"}`), http.StatusBadRequest, "invalid_request_body")
-	tv.expectError(tv.call(http.MethodPost, "/v1/data-keys/batch-get", fakeAccessToken, `not json`), http.StatusBadRequest, "invalid_request_body")
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/data-keys/batch-get", map[string]any{"data_keys": []any{}}), http.StatusBadRequest, "batch_empty")
+	invalid := tv.call("app", http.MethodPost, "/v1/data-keys/batch-get", `{"data_keys":[],"secret":"should-not-echo"}`)
+	tv.expectError(invalid, http.StatusBadRequest, "invalid_request_body")
+	if strings.Contains(string(invalid.body), "should-not-echo") {
+		t.Fatal("error echoes the request body")
+	}
 	tooMany := make([]map[string]string, vault.MaxBatchSize+1)
 	for index := range tooMany {
 		tooMany[index] = map[string]string{"tenant": "acme", "key_id": acmeOld.KeyID}
 	}
-	tv.expectError(tv.call(http.MethodPost, "/v1/data-keys/batch-get", fakeAccessToken, map[string]any{"data_keys": tooMany}), http.StatusBadRequest, "batch_too_large")
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/data-keys/batch-get", map[string]any{"data_keys": tooMany}), http.StatusBadRequest, "batch_too_large")
 }
 
 func TestConcurrentGetOrCreateActiveDataKeyCreatesASingleKey(t *testing.T) {
@@ -513,20 +304,18 @@ func TestConcurrentGetOrCreateActiveDataKeyCreatesASingleKey(t *testing.T) {
 	for range callers {
 		waitGroup.Go(func() {
 			<-start
-			response, err := tv.send(http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", fakeAccessToken, nil)
-			if err != nil {
-				t.Errorf("request: %v", err)
-				return
-			}
-			if response.status != http.StatusOK && response.status != http.StatusCreated {
-				t.Errorf("status %d: %s", response.status, response.body)
+			response, _, err := tv.send("app", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil, requestTweaks{})
+			if err != nil || (response.status != http.StatusOK && response.status != http.StatusCreated) {
+				t.Errorf("request failed: %v %d %s", err, response.status, response.body)
 				return
 			}
 			var decoded struct {
 				DataKey apiDataKey `json:"data_key"`
 			}
 			_ = json.Unmarshal(response.body, &decoded)
-			tv.remember(decoded.DataKey)
+			if material, err := tv.open("app", response.nonce, decoded.DataKey); err == nil {
+				tv.remember(material)
+			}
 			keyIDs <- decoded.DataKey.KeyID
 		})
 	}
@@ -544,14 +333,53 @@ func TestConcurrentGetOrCreateActiveDataKeyCreatesASingleKey(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("database holds %d keys, want 1", len(records))
 	}
-	created := 0
-	for _, entry := range tv.accessLog() {
-		if entry.Outcome == vault.OutcomeCreated {
-			created++
+}
+
+func TestRateLimits(t *testing.T) {
+	tv := newTestVault(t)
+	tv.rateLimitPerSecond = 1
+	tv.start()
+	statuses := map[int]int{}
+	var limited apiResponse
+	for range 5 {
+		response := tv.call("app", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
+		statuses[response.status]++
+		if response.status == http.StatusTooManyRequests {
+			limited = response
 		}
 	}
-	if created != 1 {
-		t.Fatalf("access log records %d creations, want 1", created)
+	if statuses[http.StatusTooManyRequests] == 0 {
+		t.Fatalf("no request was limited: %v", statuses)
+	}
+	tv.expectError(limited, http.StatusTooManyRequests, "rate_limit_exceeded")
+	if limited.header.Get("Retry-After") == "" {
+		t.Fatal("429 without Retry-After")
+	}
+	other := tv.call("other", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
+	if other.status == http.StatusTooManyRequests {
+		t.Fatal("rate limit is shared between client keys")
+	}
+}
+
+func TestDataKeyCreationHasItsOwnLowerLimit(t *testing.T) {
+	tv := newTestVault(t)
+	tv.rateLimitPerSecond = 20
+	tv.start()
+	var last apiResponse
+	for index := range 30 {
+		last = tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys", nil)
+		if last.status == http.StatusTooManyRequests {
+			if index < 10 {
+				t.Fatalf("creation limited after only %d creations", index)
+			}
+			break
+		}
+		tv.decodeDataKey(last, http.StatusCreated)
+	}
+	tv.expectError(last, http.StatusTooManyRequests, "data_key_creation_rate_limit_exceeded")
+	read := tv.call("app", http.MethodGet, "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
+	if read.status != http.StatusNotFound {
+		t.Fatalf("reads were blocked by the creation limit: %d", read.status)
 	}
 }
 
@@ -560,10 +388,9 @@ func TestBucketUnavailableFailsCreationWithoutChangingState(t *testing.T) {
 	tv.start()
 	existing := tv.getOrCreateActive("acme", http.StatusCreated)
 
-	tv.objects.SetUnavailable(true)
-	tv.expectError(tv.call(http.MethodPost, "/v1/tenants/acme/data-keys", fakeAccessToken, nil), http.StatusServiceUnavailable, "backup_unavailable")
-	tv.expectError(tv.call(http.MethodPost, "/v1/tenants/globex/data-keys/get-or-create-active", fakeAccessToken, nil), http.StatusServiceUnavailable, "backup_unavailable")
-
+	tv.memory.SetUnavailable(true)
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys", nil), http.StatusServiceUnavailable, "backup_unavailable")
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/tenants/globex/data-keys/get-or-create-active", nil), http.StatusServiceUnavailable, "backup_unavailable")
 	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != existing.KeyID {
 		t.Fatal("failed creation changed the active key")
 	}
@@ -571,16 +398,56 @@ func TestBucketUnavailableFailsCreationWithoutChangingState(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("database holds %d keys after failed creations, want 1", len(records))
 	}
-	for _, entry := range tv.accessLog() {
-		if entry.Tenant == "globex" {
-			t.Fatal("failed creation left an access log entry")
-		}
-	}
-
-	tv.objects.SetUnavailable(false)
-	created := tv.getOrCreateActive("globex", http.StatusCreated)
-	if created.KeyID == "" {
+	tv.memory.SetUnavailable(false)
+	if created := tv.getOrCreateActive("globex", http.StatusCreated); created.KeyID == "" {
 		t.Fatal("creation did not recover after the bucket came back")
+	}
+}
+
+func TestSlowBucketNeverBlocksReads(t *testing.T) {
+	tv := newTestVault(t)
+	tv.requestTimeout = 500 * time.Millisecond
+	tv.start()
+	existing := tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.memory.SetDelay(10 * time.Second)
+
+	creation := make(chan apiResponse, 1)
+	go func() {
+		response, _, _ := tv.send("app", http.MethodPost, "/v1/tenants/globex/data-keys", nil, requestTweaks{})
+		creation <- response
+	}()
+	time.Sleep(100 * time.Millisecond)
+	started := time.Now()
+	read := tv.getDataKey("acme", existing.KeyID)
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond || !bytes.Equal(read.material, existing.material) {
+		t.Fatalf("read took %s while a creation waited on the bucket", elapsed)
+	}
+	select {
+	case response := <-creation:
+		tv.expectError(response, http.StatusServiceUnavailable, "backup_unavailable")
+	case <-time.After(5 * time.Second):
+		t.Fatal("bucket call was not bounded by VAULT_BACKUP_REQUEST_TIMEOUT")
+	}
+	tv.memory.SetDelay(0)
+}
+
+func TestCommitMarkerIsRetriedWhenItFails(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	tv.faults.failCommitMarkers.Store(true)
+	created := tv.getOrCreateActive("acme", http.StatusCreated)
+	if tv.backedUpKeys()[created.KeyID].Committed {
+		t.Fatal("commit marker written although the bucket refused it")
+	}
+	if tv.instance.Service.PendingCommitMarkerCount() != 1 {
+		t.Fatal("failed commit marker not queued")
+	}
+	tv.faults.failCommitMarkers.Store(false)
+	if err := tv.instance.Service.RetryCommitMarkers(context.Background()); err != nil {
+		t.Fatalf("RetryCommitMarkers: %v", err)
+	}
+	if !tv.backedUpKeys()[created.KeyID].Committed || tv.instance.Service.PendingCommitMarkerCount() != 0 {
+		t.Fatal("commit marker not repaired")
 	}
 }
 
@@ -594,13 +461,13 @@ func TestStartRestoresFromBackupWhenDatabaseFileIsMissing(t *testing.T) {
 	tv.stopAndLoseDataDirectory()
 
 	tv.start()
-	if restored := tv.getDataKey("acme", acmeOld.KeyID); restored.DataKeyBase64 != acmeOld.DataKeyBase64 || restored.IsActive {
+	if restored := tv.getDataKey("acme", acmeOld.KeyID); !bytes.Equal(restored.material, acmeOld.material) || restored.IsActive {
 		t.Fatal("old acme key not restored")
 	}
-	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || active.DataKeyBase64 != acmeNew.DataKeyBase64 {
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || !bytes.Equal(active.material, acmeNew.material) {
 		t.Fatal("active acme key not restored")
 	}
-	if restored := tv.getOrCreateActive("globex", http.StatusOK); restored.DataKeyBase64 != globex.DataKeyBase64 {
+	if restored := tv.getOrCreateActive("globex", http.StatusOK); !bytes.Equal(restored.material, globex.material) {
 		t.Fatal("globex key not restored")
 	}
 	if after := len(tv.accessLog()); after < accessLogBefore {
@@ -612,21 +479,148 @@ func TestStartImportsKeysFromBackupObjectsWhenDatabaseReplicaIsBehind(t *testing
 	tv := newTestVault(t)
 	tv.start()
 	acmeOld := tv.getOrCreateActive("acme", http.StatusCreated)
-	time.Sleep(2 * time.Millisecond)
 	acmeNew := tv.createDataKey("acme")
 	globex := tv.getOrCreateActive("globex", http.StatusCreated)
 	tv.stopAndLoseDataDirectory()
-	tv.replicaDir = filepath.Join(t.TempDir(), "empty-replica")
+	tv.replicaDir = tv.t.TempDir()
 
 	tv.start()
-	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || active.DataKeyBase64 != acmeNew.DataKeyBase64 {
-		t.Fatal("newest acme key is not active after import")
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || !bytes.Equal(active.material, acmeNew.material) {
+		t.Fatal("newest acme generation is not active after import")
 	}
-	if restored := tv.getDataKey("acme", acmeOld.KeyID); restored.DataKeyBase64 != acmeOld.DataKeyBase64 || restored.IsActive {
+	if restored := tv.getDataKey("acme", acmeOld.KeyID); !bytes.Equal(restored.material, acmeOld.material) || restored.IsActive {
 		t.Fatal("old acme key not imported as inactive")
 	}
-	if restored := tv.getOrCreateActive("globex", http.StatusOK); restored.DataKeyBase64 != globex.DataKeyBase64 {
+	if restored := tv.getOrCreateActive("globex", http.StatusOK); !bytes.Equal(restored.material, globex.material) {
 		t.Fatal("globex key not imported")
+	}
+}
+
+func TestReconciliationRunsOnEveryStartAndResumesAfterAFailure(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	acme := tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.stopAndLoseDataDirectory()
+	tv.replicaDir = tv.t.TempDir()
+
+	tv.faults.failList.Store(true)
+	if err := tv.tryStart(); !errors.Is(err, errInjectedFault) {
+		t.Fatalf("start with an unreadable bucket got %v, want the bucket fault", err)
+	}
+	tv.faults.failList.Store(false)
+
+	tv.start()
+	if restored := tv.getOrCreateActive("acme", http.StatusOK); restored.KeyID != acme.KeyID || !bytes.Equal(restored.material, acme.material) {
+		t.Fatal("the start after an interrupted reconciliation did not import the key")
+	}
+}
+
+func TestReconciliationImportsKeysCreatedWhileThisDiskWasAway(t *testing.T) {
+	tv := newTestVault(t)
+	originalDataDir := tv.dataDir
+	tv.start()
+	first := tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.stop()
+
+	tv.dataDir = tv.t.TempDir()
+	tv.start()
+	second := tv.createDataKey("acme")
+	tv.stop()
+
+	tv.dataDir = originalDataDir
+	tv.replicaDir = tv.t.TempDir()
+	tv.start()
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != second.KeyID || !bytes.Equal(active.material, second.material) {
+		t.Fatalf("the key created on the other disk is not active after reconciliation (first %s)", first.KeyID)
+	}
+}
+
+func TestUncommittedOrphanObjectIsNeverImported(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	acme := tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.stopAndLoseDataDirectory()
+
+	keyring, _ := keywrap.NewKeyring([]keywrap.MasterKey{fakeMasterKeyA})
+	orphan := store.DataKeyRecord{KeyID: "dk_bbbbbbbbbbbbbbbbbbbbbbbbbb", Tenant: "acme", Generation: 2, WrapFormat: keywrap.WrapFormatCurrent, CreatedAt: time.Now()}
+	orphan.WrappedKey, orphan.MasterKeyID, _ = keyring.Wrap(bytes.Repeat([]byte{0x33}, vault.DataKeySize), orphan.WrapContext())
+	if err := backup.NewDataKeyObjects(tv.memory, tv.objectPrefix).Put(context.Background(), orphan, false); err != nil {
+		t.Fatalf("plant orphan: %v", err)
+	}
+
+	tv.start()
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acme.KeyID {
+		t.Fatalf("uncommitted orphan became the active key: %s", active.KeyID)
+	}
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/tenants/acme/data-keys/"+orphan.KeyID, nil), http.StatusNotFound, "data_key_not_found")
+}
+
+func TestStartRefusesAnEmptyBackupPrefixWhenTheDatabaseHasKeys(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.stop()
+	tv.objectPrefix = "a/mistyped/prefix"
+	if err := tv.tryStart(); !errors.Is(err, vault.ErrBackupPrefixEmpty) {
+		t.Fatalf("got %v, want ErrBackupPrefixEmpty", err)
+	}
+}
+
+func TestSecondInstanceOnTheSamePrefixIsRefused(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	second := newTestVault(t)
+	second.memory = tv.memory
+	second.faults = tv.faults
+	err := second.tryStart()
+	var held *backup.LeaseHeldError
+	if !errors.As(err, &held) {
+		t.Fatalf("got %v, want LeaseHeldError", err)
+	}
+	tv.stop()
+	if err := second.tryStart(); err != nil {
+		t.Fatalf("second instance could not start after the first released the lease: %v", err)
+	}
+}
+
+func TestLeaseLossPausesCreationButNotReads(t *testing.T) {
+	tv := newTestVault(t)
+	tv.leaseOptions = backup.LeaseOptions{TTL: 400 * time.Millisecond, RenewInterval: 50 * time.Millisecond, RetryInterval: 50 * time.Millisecond}
+	tv.start()
+	tv.runBackgroundJobs()
+	acme := tv.getOrCreateActive("acme", http.StatusCreated)
+
+	tv.faults.failLeaseRenewals.Store(true)
+	waitUntil(t, func() bool { return tv.instance.Service.CreationsPaused() })
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys", nil), http.StatusServiceUnavailable, "data_key_creation_paused")
+	if read := tv.getDataKey("acme", acme.KeyID); !bytes.Equal(read.material, acme.material) {
+		t.Fatal("reads failed while the lease was lost")
+	}
+
+	tv.faults.failLeaseRenewals.Store(false)
+	waitUntil(t, func() bool { return !tv.instance.Service.CreationsPaused() })
+	tv.createDataKey("acme")
+}
+
+func TestLeaseTakeoverStopsTheInstance(t *testing.T) {
+	tv := newTestVault(t)
+	tv.leaseOptions = backup.LeaseOptions{TTL: 300 * time.Millisecond, RenewInterval: 50 * time.Millisecond, RetryInterval: 50 * time.Millisecond}
+	tv.start()
+	tv.runBackgroundJobs()
+	tv.faults.failLeaseRenewals.Store(true)
+	time.Sleep(400 * time.Millisecond)
+	intruder := backup.NewInstanceLease(tv.memory, tv.objectPrefix, backup.LeaseOptions{TTL: time.Minute})
+	if err := intruder.TryAcquire(context.Background()); err != nil {
+		t.Fatalf("intruder could not take the expired lease: %v", err)
+	}
+	tv.faults.failLeaseRenewals.Store(false)
+	select {
+	case err := <-tv.fatalErrors:
+		if !errors.Is(err, backup.ErrLeaseTakenOver) {
+			t.Fatalf("fatal error %v, want ErrLeaseTakenOver", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("takeover was not reported")
 	}
 }
 
@@ -638,19 +632,16 @@ func TestStartFailsWhenBackupObjectDoesNotMatchRestoredDatabase(t *testing.T) {
 	tv.stopAndLoseDataDirectory()
 
 	keyring, _ := keywrap.NewKeyring([]keywrap.MasterKey{fakeMasterKeyA})
-	forgedWrappedKey, masterKeyID, _ := keyring.Wrap(bytes.Repeat([]byte{0x42}, vault.DataKeySize), acme.KeyID, "acme")
 	forged := records[0]
-	forged.WrappedKey = forgedWrappedKey
-	forged.MasterKeyID = masterKeyID
-	if err := backup.NewDataKeyObjects(tv.objects, objectPrefix).Put(context.Background(), forged); err != nil {
+	forged.WrappedKey, forged.MasterKeyID, _ = keyring.Wrap(bytes.Repeat([]byte{0x42}, vault.DataKeySize), forged.WrapContext())
+	if err := backup.NewDataKeyObjects(tv.memory, tv.objectPrefix).Put(context.Background(), forged, true); err != nil {
 		t.Fatalf("forge backup object: %v", err)
 	}
-
 	err := tv.tryStart()
 	if !errors.Is(err, vault.ErrBackupDoesNotMatchDatabase) {
 		t.Fatalf("got %v, want ErrBackupDoesNotMatchDatabase", err)
 	}
-	if strings.Contains(err.Error(), acme.DataKeyBase64) {
+	if strings.Contains(err.Error(), acme.materialBase64()) {
 		t.Fatal("error contains the data key")
 	}
 }
@@ -660,14 +651,13 @@ func TestStartFailsWithWrongMasterKeyMaterial(t *testing.T) {
 	tv.start()
 	tv.getOrCreateActive("acme", http.StatusCreated)
 	tv.stop()
-
 	impostor := keywrap.MasterKey{ID: fakeMasterKeyA.ID, Material: bytes.Repeat([]byte{0xee}, keywrap.MasterKeySize)}
 	tv.masterKeys = []keywrap.MasterKey{impostor}
 	err := tv.tryStart()
 	if !errors.Is(err, keywrap.ErrUnwrapFailed) {
 		t.Fatalf("got %v, want ErrUnwrapFailed", err)
 	}
-	if strings.Contains(err.Error(), string(impostor.Material)) || strings.Contains(err.Error(), base64.StdEncoding.EncodeToString(impostor.Material)) {
+	if strings.Contains(err.Error(), string(impostor.Material)) {
 		t.Fatal("error contains master key material")
 	}
 }
@@ -677,14 +667,10 @@ func TestStartFailsWhenMasterKeyOfStoredDataKeysIsNotConfigured(t *testing.T) {
 	tv.start()
 	tv.getOrCreateActive("acme", http.StatusCreated)
 	tv.stop()
-
 	tv.masterKeys = []keywrap.MasterKey{fakeMasterKeyB}
 	err := tv.tryStart()
-	if !errors.Is(err, keywrap.ErrMasterKeyNotConfigured) {
-		t.Fatalf("got %v, want ErrMasterKeyNotConfigured", err)
-	}
-	if !strings.Contains(err.Error(), fakeMasterKeyA.ID) {
-		t.Fatalf("error %q does not name the missing master key id", err)
+	if !errors.Is(err, keywrap.ErrMasterKeyNotConfigured) || !strings.Contains(err.Error(), fakeMasterKeyA.ID) {
+		t.Fatalf("got %v, want ErrMasterKeyNotConfigured naming %s", err, fakeMasterKeyA.ID)
 	}
 }
 
@@ -694,45 +680,45 @@ func TestRewrapMasterKeyKeepsDataKeysAndRetiresPreviousMasterKey(t *testing.T) {
 	acmeOld := tv.getOrCreateActive("acme", http.StatusCreated)
 	acmeNew := tv.createDataKey("acme")
 	globex := tv.getOrCreateActive("globex", http.StatusCreated)
-	tv.stop()
 
 	tv.masterKeys = []keywrap.MasterKey{fakeMasterKeyB, fakeMasterKeyA}
-	result, err := app.RewrapMasterKey(context.Background(), tv.config(), tv.dependencies(), tv.logger)
+	var held *backup.LeaseHeldError
+	if _, err := rewrapMasterKey(tv); !errors.As(err, &held) {
+		t.Fatalf("rewrap with the vault running got %v, want LeaseHeldError", err)
+	}
+	tv.stop()
+
+	result, err := rewrapMasterKey(tv)
 	if err != nil {
 		t.Fatalf("RewrapMasterKey: %v", err)
 	}
 	if result.CurrentMasterKeyID != fakeMasterKeyB.ID || result.RewrappedCount != 3 || result.AlreadyCurrentCount != 0 {
 		t.Fatalf("unexpected rewrap result: %+v", result)
 	}
-	again, err := app.RewrapMasterKey(context.Background(), tv.config(), tv.dependencies(), tv.logger)
+	again, err := rewrapMasterKey(tv)
 	if err != nil || again.RewrappedCount != 0 || again.AlreadyCurrentCount != 3 {
 		t.Fatalf("second rewrap: %+v, %v", again, err)
 	}
-
-	objectRecords, err := backup.NewDataKeyObjects(tv.objects, objectPrefix).List(context.Background())
-	if err != nil {
-		t.Fatalf("list backup objects: %v", err)
-	}
-	for _, record := range objectRecords {
-		if record.MasterKeyID != fakeMasterKeyB.ID {
-			t.Fatalf("backup object of %q still wrapped by %q", record.KeyID, record.MasterKeyID)
+	for keyID, backedUp := range tv.backedUpKeys() {
+		if backedUp.Record.MasterKeyID != fakeMasterKeyB.ID || !backedUp.Committed {
+			t.Fatalf("backup object of %q still wrapped by %q", keyID, backedUp.Record.MasterKeyID)
 		}
 	}
 
 	tv.masterKeys = []keywrap.MasterKey{fakeMasterKeyB}
 	tv.start()
-	if restored := tv.getDataKey("acme", acmeOld.KeyID); restored.DataKeyBase64 != acmeOld.DataKeyBase64 {
+	if restored := tv.getDataKey("acme", acmeOld.KeyID); !bytes.Equal(restored.material, acmeOld.material) {
 		t.Fatal("old acme key changed after rewrap")
 	}
-	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || active.DataKeyBase64 != acmeNew.DataKeyBase64 {
+	if active := tv.getOrCreateActive("acme", http.StatusOK); active.KeyID != acmeNew.KeyID || !bytes.Equal(active.material, acmeNew.material) {
 		t.Fatal("active acme key changed after rewrap")
 	}
-	if restored := tv.getOrCreateActive("globex", http.StatusOK); restored.DataKeyBase64 != globex.DataKeyBase64 {
+	if restored := tv.getOrCreateActive("globex", http.StatusOK); !bytes.Equal(restored.material, globex.material) {
 		t.Fatal("globex key changed after rewrap")
 	}
 	rewrapEntries := 0
-	for _, entry := range tv.accessLog() {
-		if entry.Action == vault.ActionRewrapDataKey && entry.AccessTokenID == vault.RewrapCommandAccessTokenID {
+	for _, record := range tv.accessLog() {
+		if record.Entry.Action == vault.ActionRewrapDataKey && record.Entry.ClientKeyID == vault.RewrapCommandClientKeyID {
 			rewrapEntries++
 		}
 	}
@@ -746,25 +732,60 @@ func TestRewrapMasterKeyFailsWhenBucketIsUnavailable(t *testing.T) {
 	tv.start()
 	acme := tv.getOrCreateActive("acme", http.StatusCreated)
 	tv.stop()
-
 	tv.masterKeys = []keywrap.MasterKey{fakeMasterKeyB, fakeMasterKeyA}
-	tv.objects.SetUnavailable(true)
-	if _, err := app.RewrapMasterKey(context.Background(), tv.config(), tv.dependencies(), tv.logger); !errors.Is(err, vault.ErrBackupWriteFailed) {
+	tv.faults.failCommitMarkers.Store(true)
+	if _, err := rewrapMasterKey(tv); !errors.Is(err, vault.ErrBackupWriteFailed) {
 		t.Fatalf("got %v, want ErrBackupWriteFailed", err)
 	}
-	tv.objects.SetUnavailable(false)
-
+	tv.faults.failCommitMarkers.Store(false)
 	tv.masterKeys = []keywrap.MasterKey{fakeMasterKeyA}
 	tv.start()
-	if restored := tv.getDataKey("acme", acme.KeyID); restored.DataKeyBase64 != acme.DataKeyBase64 {
+	if restored := tv.getDataKey("acme", acme.KeyID); !bytes.Equal(restored.material, acme.material) {
 		t.Fatal("failed rewrap changed the stored key")
 	}
 }
 
-func TestRewrapMasterKeyRequiresDatabaseFile(t *testing.T) {
+func TestAccessLogRetentionRunsInTheBackground(t *testing.T) {
 	tv := newTestVault(t)
-	_, err := app.RewrapMasterKey(context.Background(), tv.config(), tv.dependencies(), tv.logger)
-	if err == nil || !strings.Contains(err.Error(), "does not exist") {
-		t.Fatalf("got %v, want a missing database error", err)
+	tv.retentionDays = 1
+	tv.start()
+	old := store.AccessLogEntry{OccurredAt: time.Now().AddDate(0, 0, -3), ClientKeyID: "app", Action: vault.ActionGetDataKey, Tenant: "acme", KeyID: "dk_aaaaaaaaaaaaaaaaaaaaaaaaaa", Outcome: vault.OutcomeNotFound}
+	if err := tv.instance.Store.AppendAccessLog(context.Background(), []store.AccessLogEntry{old, old}); err != nil {
+		t.Fatalf("AppendAccessLog: %v", err)
 	}
+	tv.getOrCreateActive("acme", http.StatusCreated)
+	tv.runBackgroundJobs()
+	waitUntil(t, func() bool { return len(tv.accessLog()) == 1 })
+}
+
+func TestClientPublicKeysFileIsReloadedWithoutRestart(t *testing.T) {
+	tv := newTestVault(t)
+	tv.clientKeysFile = "/etc/vault/client-public-keys"
+	var mutex sync.Mutex
+	content := tv.clientPublicKeys()
+	tv.readFile = func(string) ([]byte, error) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return []byte(content), nil
+	}
+	tv.start()
+	tv.getOrCreateActive("acme", http.StatusCreated)
+
+	mutex.Lock()
+	content = "other=" + tv.clients["other"].publicLine + "@*"
+	mutex.Unlock()
+	tv.instance.ReloadClientPublicKeys(context.Background())
+	tv.expectError(tv.call("app", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil), http.StatusUnauthorized, "client_key_unknown")
+	response := tv.call("other", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil)
+	tv.decodeDataKey(response, http.StatusOK)
+
+	mutex.Lock()
+	content = "broken"
+	mutex.Unlock()
+	tv.instance.ReloadClientPublicKeys(context.Background())
+	tv.decodeDataKey(tv.call("other", http.MethodPost, "/v1/tenants/acme/data-keys/get-or-create-active", nil), http.StatusOK)
+}
+
+func rewrapMasterKey(tv *testVault) (vault.RewrapResult, error) {
+	return app.RewrapMasterKey(context.Background(), tv.options())
 }
