@@ -9,14 +9,27 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/thewisematrix/idunio-vault/internal/clientauth"
 )
 
 const (
 	fakeCurrentMasterKey  = "Y3VycmVudC1tYXN0ZXIta2V5LTMyLWJ5dGVzLWxvbmc="
 	fakePreviousMasterKey = "cHJldmlvdXMtbWFzdGVyLWtleS0zMi1ieXRlLWxvbmc="
-	fakeAccessToken       = "fake-client-access-token-0123456789abcdef"
-	fakeOtherAccessToken  = "fake-other-access-token-0123456789abcdef"
 )
+
+var (
+	appPublicKeyLine       = generatePublicKeyLine()
+	reportingPublicKeyLine = generatePublicKeyLine()
+)
+
+func generatePublicKeyLine() string {
+	_, publicLine, err := clientauth.GenerateClientKeys()
+	if err != nil {
+		panic(err)
+	}
+	return publicLine
+}
 
 func environment(values map[string]string) func(string) string {
 	return func(name string) string { return values[name] }
@@ -38,11 +51,11 @@ func files(contents map[string]string) func(string) ([]byte, error) {
 
 func validEnvironment() map[string]string {
 	return map[string]string{
-		EnvMasterKeys:   "current:" + fakeCurrentMasterKey + ",previous:" + fakePreviousMasterKey,
-		EnvAccessTokens: "app:" + fakeAccessToken + ",reporting:" + fakeOtherAccessToken,
-		EnvBackupURL:    "s3://vault-backups/production/",
-		EnvTLSCertFile:  "/tls/tls.crt",
-		EnvTLSKeyFile:   "/tls/tls.key",
+		EnvMasterKeys:       "current:" + fakeCurrentMasterKey + ",previous:" + fakePreviousMasterKey,
+		EnvClientPublicKeys: "app=" + appPublicKeyLine + "@*; reporting=" + reportingPublicKeyLine + "@acme|globex:read",
+		EnvBackupURL:        "s3://vault-backups/production/",
+		EnvTLSCertFile:      "/tls/tls.crt",
+		EnvTLSKeyFile:       "/tls/tls.key",
 	}
 }
 
@@ -67,49 +80,36 @@ func TestLoadAppliesDefaultsAndParsesEntries(t *testing.T) {
 	if !bytes.Equal(cfg.MasterKeys[0].Material, expected) {
 		t.Fatal("current master key material was not decoded")
 	}
-	if len(cfg.AccessTokens) != 2 || cfg.AccessTokens[0].ID != "app" || cfg.AccessTokens[0].Token != fakeAccessToken {
-		t.Fatalf("access tokens parsed wrong")
+	if len(cfg.ClientKeys) != 2 || cfg.ClientKeys[0].ID != "app" || clientauth.FormatPublicKeyLine(cfg.ClientKeys[0].SigningKey, cfg.ClientKeys[0].SealingKey) != appPublicKeyLine {
+		t.Fatalf("client public keys parsed wrong")
 	}
 	if cfg.Backup != (BackupLocation{Scheme: BackupSchemeS3, Bucket: "vault-backups", Prefix: "production"}) {
 		t.Fatalf("backup location parsed wrong: %+v", cfg.Backup)
 	}
-	if scope := cfg.ScopeOf("app"); !scope.AllTenants || scope.ReadOnly {
-		t.Fatalf("token without scope entry must reach every tenant with write access: %+v", scope)
+	if scope := cfg.ClientKeys[0].Scope; !scope.AllTenants || scope.ReadOnly {
+		t.Fatalf("app scope parsed wrong: %+v", scope)
+	}
+	reporting := cfg.ClientKeys[1].Scope
+	if reporting.AllTenants || !reporting.ReadOnly || !reporting.AllowsTenant("acme") || !reporting.AllowsTenant("globex") || reporting.AllowsTenant("initech") {
+		t.Fatalf("reporting scope parsed wrong: %+v", reporting)
 	}
 }
 
 func TestLoadReadsSecretsFromFiles(t *testing.T) {
 	values := validEnvironment()
 	delete(values, EnvMasterKeys)
-	delete(values, EnvAccessTokens)
+	delete(values, EnvClientPublicKeys)
 	values[EnvMasterKeysFile] = "/run/secrets/master-keys"
-	values[EnvAccessTokensFile] = "/run/secrets/access-tokens"
+	values[EnvClientPublicKeysFile] = "/etc/vault/client-public-keys"
 	cfg, err := Load(environment(values), files(map[string]string{
-		"/run/secrets/master-keys":   "current:" + fakeCurrentMasterKey + "\n",
-		"/run/secrets/access-tokens": "app:" + fakeAccessToken + "\n",
+		"/run/secrets/master-keys":      "current:" + fakeCurrentMasterKey + "\n",
+		"/etc/vault/client-public-keys": "app=" + appPublicKeyLine + "@acme\n",
 	}))
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if len(cfg.MasterKeys) != 1 || len(cfg.AccessTokens) != 1 || cfg.AccessTokensFile != "/run/secrets/access-tokens" {
+	if len(cfg.MasterKeys) != 1 || len(cfg.ClientKeys) != 1 || cfg.ClientPublicKeysFile != "/etc/vault/client-public-keys" {
 		t.Fatalf("secrets not read from files: %+v", cfg)
-	}
-}
-
-func TestLoadParsesAccessTokenScopes(t *testing.T) {
-	values := validEnvironment()
-	values[EnvAccessTokenScopes] = "app=acme|globex; reporting=*:read"
-	cfg, err := Load(environment(values), noFiles)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	app := cfg.ScopeOf("app")
-	if app.AllTenants || app.ReadOnly || !app.AllowsTenant("acme") || !app.AllowsTenant("globex") || app.AllowsTenant("initech") {
-		t.Fatalf("app scope parsed wrong: %+v", app)
-	}
-	reporting := cfg.ScopeOf("reporting")
-	if !reporting.AllTenants || !reporting.ReadOnly {
-		t.Fatalf("reporting scope parsed wrong: %+v", reporting)
 	}
 }
 
@@ -161,7 +161,7 @@ func TestSecretFileWarnings(t *testing.T) {
 	closed := filepath.Join(directory, "closed")
 	_ = os.WriteFile(open, []byte("x"), 0o644)
 	_ = os.WriteFile(closed, []byte("x"), 0o400)
-	warnings := SecretFileWarnings(Config{MasterKeysFile: open, AccessTokensFile: closed})
+	warnings := SecretFileWarnings(Config{MasterKeysFile: open, TLSKeyFile: closed})
 	if len(warnings) != 1 || !strings.Contains(warnings[0], open) {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}
@@ -207,41 +207,33 @@ func TestLoadRejectsInvalidValuesWithoutEchoingSecrets(t *testing.T) {
 			expectedReason: `repeats the id "same"`,
 			secret:         fakePreviousMasterKey,
 		},
-		"missing access tokens": {
-			values:         map[string]string{EnvAccessTokens: " "},
-			expectedReason: "VAULT_ACCESS_TOKENS or VAULT_ACCESS_TOKENS_FILE is required",
+		"missing client public keys": {
+			values:         map[string]string{EnvClientPublicKeys: " "},
+			expectedReason: "VAULT_CLIENT_PUBLIC_KEYS or VAULT_CLIENT_PUBLIC_KEYS_FILE is required",
 		},
-		"short access token": {
-			values:         map[string]string{EnvAccessTokens: "app:short-secret-token"},
-			expectedReason: "shorter than 32 characters",
-			secret:         "short-secret-token",
+		"client keys in env and file": {
+			values:         map[string]string{EnvClientPublicKeysFile: "/etc/vault/client-public-keys"},
+			expectedReason: "set only one of VAULT_CLIENT_PUBLIC_KEYS and VAULT_CLIENT_PUBLIC_KEYS_FILE",
 		},
-		"low entropy access token": {
-			values:         map[string]string{EnvAccessTokens: "app:" + strings.Repeat("ab", 20)},
-			expectedReason: "fewer than 10 distinct characters",
-			secret:         strings.Repeat("ab", 20),
+		"client key without scope": {
+			values:         map[string]string{EnvClientPublicKeys: "app=" + appPublicKeyLine},
+			expectedReason: "is not in the form id=<public key line>@<tenants>[:read]",
 		},
-		"access token without id": {
-			values:         map[string]string{EnvAccessTokens: fakeAccessToken},
-			expectedReason: "entry 1 is not in the form id:token",
-			secret:         fakeAccessToken,
+		"client key with malformed line": {
+			values:         map[string]string{EnvClientPublicKeys: "app=ed25519:abc.x25519:def@*"},
+			expectedReason: "public key line must be",
 		},
-		"reused access token": {
-			values:         map[string]string{EnvAccessTokens: "a:" + fakeAccessToken + ",b:" + fakeAccessToken},
-			expectedReason: "reuses the token of another entry",
-			secret:         fakeAccessToken,
+		"client key with invalid tenant": {
+			values:         map[string]string{EnvClientPublicKeys: "app=" + appPublicKeyLine + "@acme|bad tenant"},
+			expectedReason: "tenants must be *",
 		},
-		"scope for unknown token": {
-			values:         map[string]string{EnvAccessTokenScopes: "typo=acme"},
-			expectedReason: `names the access token id "typo", which is not configured`,
+		"repeated client key id": {
+			values:         map[string]string{EnvClientPublicKeys: "app=" + appPublicKeyLine + "@*;app=" + reportingPublicKeyLine + "@*"},
+			expectedReason: `repeats the id "app"`,
 		},
-		"scope with invalid tenant": {
-			values:         map[string]string{EnvAccessTokenScopes: "app=acme|bad tenant"},
-			expectedReason: "has an invalid tenant",
-		},
-		"scope without equals": {
-			values:         map[string]string{EnvAccessTokenScopes: "app"},
-			expectedReason: "is not in the form id=tenant1|tenant2",
+		"reused client public key": {
+			values:         map[string]string{EnvClientPublicKeys: "app=" + appPublicKeyLine + "@*;copy=" + appPublicKeyLine + "@*"},
+			expectedReason: "reuses the public key of another entry",
 		},
 		"missing backup url": {
 			values:         map[string]string{EnvBackupURL: ""},
@@ -313,7 +305,7 @@ func TestLoadRejectsInvalidValuesWithoutEchoingSecrets(t *testing.T) {
 			if testCase.secret != "" && strings.Contains(err.Error(), testCase.secret) {
 				t.Fatal("error message echoes a secret value")
 			}
-			if strings.Contains(err.Error(), fakeAccessToken) || strings.Contains(err.Error(), fakeCurrentMasterKey) {
+			if strings.Contains(err.Error(), fakeCurrentMasterKey) {
 				t.Fatal("error message echoes a configured secret")
 			}
 		})

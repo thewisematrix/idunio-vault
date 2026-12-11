@@ -10,15 +10,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thewisematrix/idunio-vault/internal/clientauth"
 	"github.com/thewisematrix/idunio-vault/internal/keywrap"
 )
 
 const (
 	EnvMasterKeys                = "VAULT_MASTER_KEYS"
 	EnvMasterKeysFile            = "VAULT_MASTER_KEYS_FILE"
-	EnvAccessTokens              = "VAULT_ACCESS_TOKENS"
-	EnvAccessTokensFile          = "VAULT_ACCESS_TOKENS_FILE"
-	EnvAccessTokenScopes         = "VAULT_ACCESS_TOKEN_SCOPES"
+	EnvClientPublicKeys          = "VAULT_CLIENT_PUBLIC_KEYS"
+	EnvClientPublicKeysFile      = "VAULT_CLIENT_PUBLIC_KEYS_FILE"
 	EnvListenAddr                = "VAULT_LISTEN_ADDR"
 	EnvTLSCertFile               = "VAULT_TLS_CERT_FILE"
 	EnvTLSKeyFile                = "VAULT_TLS_KEY_FILE"
@@ -42,14 +42,12 @@ const (
 	DefaultAccessLogRetentionDays = 400
 	MaxAccessLogRetentionDays     = 36500
 
-	MinAccessTokenLength             = 32
-	MinAccessTokenDistinctCharacters = 10
-
 	BackupSchemeS3  = "s3"
 	BackupSchemeGCS = "gs"
 
 	allTenantsWildcard = "*"
 	readOnlySuffix     = ":read"
+	tenantSeparator    = "|"
 )
 
 var (
@@ -57,29 +55,6 @@ var (
 	tenantPattern      = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 	bucketOwnerPattern = regexp.MustCompile(`^[0-9]{12}$`)
 )
-
-type AccessToken struct {
-	ID    string
-	Token string
-}
-
-type AccessTokenScope struct {
-	AllTenants bool
-	Tenants    []string
-	ReadOnly   bool
-}
-
-func (s AccessTokenScope) AllowsTenant(tenant string) bool {
-	if s.AllTenants {
-		return true
-	}
-	for _, allowed := range s.Tenants {
-		if allowed == tenant {
-			return true
-		}
-	}
-	return false
-}
 
 type BackupLocation struct {
 	Scheme string
@@ -89,10 +64,9 @@ type BackupLocation struct {
 
 type Config struct {
 	MasterKeys                []keywrap.MasterKey
-	AccessTokens              []AccessToken
-	AccessTokensFile          string
+	ClientKeys                []clientauth.ClientKey
+	ClientPublicKeysFile      string
 	MasterKeysFile            string
-	AccessTokenScopes         map[string]AccessTokenScope
 	ListenAddr                string
 	TLSCertFile               string
 	TLSKeyFile                string
@@ -112,13 +86,6 @@ func (c Config) TLSEnabled() bool {
 	return c.TLSCertFile != "" && c.TLSKeyFile != ""
 }
 
-func (c Config) ScopeOf(accessTokenID string) AccessTokenScope {
-	if scope, found := c.AccessTokenScopes[accessTokenID]; found {
-		return scope
-	}
-	return AccessTokenScope{AllTenants: true}
-}
-
 func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Config, error) {
 	var problems []error
 	cfg := Config{
@@ -131,7 +98,7 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 		BackupRegion:              strings.TrimSpace(getenv(EnvBackupRegion)),
 		BackupExpectedBucketOwner: strings.TrimSpace(getenv(EnvBackupExpectedBucketOwner)),
 		MasterKeysFile:            strings.TrimSpace(getenv(EnvMasterKeysFile)),
-		AccessTokensFile:          strings.TrimSpace(getenv(EnvAccessTokensFile)),
+		ClientPublicKeysFile:      strings.TrimSpace(getenv(EnvClientPublicKeysFile)),
 	}
 
 	rawMasterKeys, err := secretValue(getenv, readFile, EnvMasterKeys, EnvMasterKeysFile)
@@ -141,14 +108,10 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 		problems = append(problems, err)
 	}
 
-	rawAccessTokens, err := secretValue(getenv, readFile, EnvAccessTokens, EnvAccessTokensFile)
+	rawClientPublicKeys, err := secretValue(getenv, readFile, EnvClientPublicKeys, EnvClientPublicKeysFile)
 	if err != nil {
 		problems = append(problems, err)
-	} else if cfg.AccessTokens, err = ParseAccessTokens(rawAccessTokens); err != nil {
-		problems = append(problems, err)
-	}
-
-	if cfg.AccessTokenScopes, err = parseAccessTokenScopes(getenv(EnvAccessTokenScopes), cfg.AccessTokens); err != nil {
+	} else if cfg.ClientKeys, err = ParseClientPublicKeys(rawClientPublicKeys); err != nil {
 		problems = append(problems, err)
 	}
 
@@ -196,7 +159,7 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 
 func SecretFileWarnings(cfg Config) []string {
 	var warnings []string
-	for _, path := range []string{cfg.MasterKeysFile, cfg.AccessTokensFile, cfg.TLSKeyFile} {
+	for _, path := range []string{cfg.MasterKeysFile, cfg.TLSKeyFile} {
 		if path == "" {
 			continue
 		}
@@ -226,14 +189,6 @@ func secretValue(getenv func(string) string, readFile func(string) ([]byte, erro
 	default:
 		return value, nil
 	}
-}
-
-func ReadAccessTokensFile(path string, readFile func(string) ([]byte, error)) ([]AccessToken, error) {
-	content, err := readFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("%s: cannot read the file %q", EnvAccessTokensFile, path)
-	}
-	return ParseAccessTokens(strings.TrimSpace(string(content)))
 }
 
 func valueOrDefault(value, fallback string) string {
@@ -330,126 +285,6 @@ func decodeBase64(encoded string) ([]byte, error) {
 	return nil, errors.New("invalid base64")
 }
 
-func ParseAccessTokens(raw string) ([]AccessToken, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, fmt.Errorf("%s or %s is required: a comma-separated list of id:token entries, each token at least %d characters", EnvAccessTokens, EnvAccessTokensFile, MinAccessTokenLength)
-	}
-	var problems []error
-	var accessTokens []AccessToken
-	seenIDs := map[string]bool{}
-	seenTokens := map[string]bool{}
-	for index, entry := range strings.Split(raw, ",") {
-		position := index + 1
-		id, token, found := strings.Cut(strings.TrimSpace(entry), ":")
-		if !found {
-			problems = append(problems, fmt.Errorf("access token entry %d is not in the form id:token", position))
-			continue
-		}
-		if !identifierPattern.MatchString(id) {
-			problems = append(problems, fmt.Errorf("access token entry %d has an invalid id: use 1 to 64 characters from A-Z a-z 0-9 . _ -", position))
-			continue
-		}
-		if seenIDs[id] {
-			problems = append(problems, fmt.Errorf("access token entry %d repeats the id %q", position, id))
-			continue
-		}
-		seenIDs[id] = true
-		if len(token) < MinAccessTokenLength {
-			problems = append(problems, fmt.Errorf("access token entry %d (id %q) has a token shorter than %d characters", position, id, MinAccessTokenLength))
-			continue
-		}
-		if strings.ContainsAny(token, " \t\r\n") {
-			problems = append(problems, fmt.Errorf("access token entry %d (id %q) has a token with whitespace", position, id))
-			continue
-		}
-		if distinctCharacters(token) < MinAccessTokenDistinctCharacters {
-			problems = append(problems, fmt.Errorf("access token entry %d (id %q) has a token with fewer than %d distinct characters; generate it with a random source such as \"openssl rand -hex 32\"", position, id, MinAccessTokenDistinctCharacters))
-			continue
-		}
-		if seenTokens[token] {
-			problems = append(problems, fmt.Errorf("access token entry %d (id %q) reuses the token of another entry", position, id))
-			continue
-		}
-		seenTokens[token] = true
-		accessTokens = append(accessTokens, AccessToken{ID: id, Token: token})
-	}
-	if len(problems) > 0 {
-		return nil, errors.Join(problems...)
-	}
-	return accessTokens, nil
-}
-
-func distinctCharacters(value string) int {
-	seen := map[rune]bool{}
-	for _, character := range value {
-		seen[character] = true
-	}
-	return len(seen)
-}
-
-func parseAccessTokenScopes(raw string, accessTokens []AccessToken) (map[string]AccessTokenScope, error) {
-	scopes := map[string]AccessTokenScope{}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return scopes, nil
-	}
-	knownIDs := map[string]bool{}
-	for _, accessToken := range accessTokens {
-		knownIDs[accessToken.ID] = true
-	}
-	var problems []error
-	for index, entry := range strings.Split(raw, ";") {
-		position := index + 1
-		entry = strings.TrimSpace(entry)
-		id, tenants, found := strings.Cut(entry, "=")
-		if !found {
-			problems = append(problems, fmt.Errorf("%s entry %d is not in the form id=tenant1|tenant2 or id=* (optionally ending with :read)", EnvAccessTokenScopes, position))
-			continue
-		}
-		id = strings.TrimSpace(id)
-		if !identifierPattern.MatchString(id) {
-			problems = append(problems, fmt.Errorf("%s entry %d has an invalid access token id", EnvAccessTokenScopes, position))
-			continue
-		}
-		if len(accessTokens) > 0 && !knownIDs[id] {
-			problems = append(problems, fmt.Errorf("%s entry %d names the access token id %q, which is not configured", EnvAccessTokenScopes, position, id))
-			continue
-		}
-		if _, repeated := scopes[id]; repeated {
-			problems = append(problems, fmt.Errorf("%s entry %d repeats the access token id %q", EnvAccessTokenScopes, position, id))
-			continue
-		}
-		scope := AccessTokenScope{}
-		tenants = strings.TrimSpace(tenants)
-		if strings.HasSuffix(tenants, readOnlySuffix) {
-			scope.ReadOnly = true
-			tenants = strings.TrimSuffix(tenants, readOnlySuffix)
-		}
-		if tenants == allTenantsWildcard {
-			scope.AllTenants = true
-			scopes[id] = scope
-			continue
-		}
-		valid := true
-		for _, tenant := range strings.Split(tenants, "|") {
-			tenant = strings.TrimSpace(tenant)
-			if !tenantPattern.MatchString(tenant) {
-				problems = append(problems, fmt.Errorf("%s entry %d (id %q) has an invalid tenant: use * or 1 to 128 characters from A-Z a-z 0-9 . _ - separated by |", EnvAccessTokenScopes, position, id))
-				valid = false
-				break
-			}
-			scope.Tenants = append(scope.Tenants, tenant)
-		}
-		if valid {
-			scopes[id] = scope
-		}
-	}
-	if len(problems) > 0 {
-		return nil, errors.Join(problems...)
-	}
-	return scopes, nil
-}
-
 func parseBackupURL(raw string) (BackupLocation, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -467,4 +302,89 @@ func parseBackupURL(raw string) (BackupLocation, error) {
 		return BackupLocation{}, fmt.Errorf("%s has no bucket name", EnvBackupURL)
 	}
 	return BackupLocation{Scheme: scheme, Bucket: bucket, Prefix: strings.Trim(prefix, "/")}, nil
+}
+
+func ReadClientPublicKeysFile(path string, readFile func(string) ([]byte, error)) ([]clientauth.ClientKey, error) {
+	content, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot read the file %q", EnvClientPublicKeysFile, path)
+	}
+	return ParseClientPublicKeys(strings.TrimSpace(string(content)))
+}
+
+func ParseClientPublicKeys(raw string) ([]clientauth.ClientKey, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, fmt.Errorf("%s or %s is required: a semicolon-separated list of id=<public key line>@<tenant1|tenant2 or *>[:read] entries", EnvClientPublicKeys, EnvClientPublicKeysFile)
+	}
+	var problems []error
+	var clientKeys []clientauth.ClientKey
+	seenIDs := map[string]bool{}
+	seenSigningKeys := map[string]bool{}
+	for index, entry := range strings.Split(raw, ";") {
+		position := index + 1
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		id, rest, found := strings.Cut(entry, "=")
+		id = strings.TrimSpace(id)
+		separator := strings.LastIndex(rest, "@")
+		if !found || separator < 0 {
+			problems = append(problems, fmt.Errorf("client public key entry %d is not in the form id=<public key line>@<tenants>[:read]", position))
+			continue
+		}
+		if !identifierPattern.MatchString(id) {
+			problems = append(problems, fmt.Errorf("client public key entry %d has an invalid id: use 1 to 64 characters from A-Z a-z 0-9 . _ -", position))
+			continue
+		}
+		if seenIDs[id] {
+			problems = append(problems, fmt.Errorf("client public key entry %d repeats the id %q", position, id))
+			continue
+		}
+		seenIDs[id] = true
+		signingKey, sealingKey, err := clientauth.ParsePublicKeyLine(rest[:separator])
+		if err != nil {
+			problems = append(problems, fmt.Errorf("client public key entry %d (id %q): %w", position, id, err))
+			continue
+		}
+		if seenSigningKeys[string(signingKey)] {
+			problems = append(problems, fmt.Errorf("client public key entry %d (id %q) reuses the public key of another entry", position, id))
+			continue
+		}
+		seenSigningKeys[string(signingKey)] = true
+		scope, err := parseAccessScope(rest[separator+1:])
+		if err != nil {
+			problems = append(problems, fmt.Errorf("client public key entry %d (id %q): %w", position, id, err))
+			continue
+		}
+		clientKeys = append(clientKeys, clientauth.ClientKey{ID: id, SigningKey: signingKey, SealingKey: sealingKey, Scope: scope})
+	}
+	if len(problems) > 0 {
+		return nil, errors.Join(problems...)
+	}
+	if len(clientKeys) == 0 {
+		return nil, fmt.Errorf("%s or %s has no entries", EnvClientPublicKeys, EnvClientPublicKeysFile)
+	}
+	return clientKeys, nil
+}
+
+func parseAccessScope(raw string) (clientauth.AccessScope, error) {
+	scope := clientauth.AccessScope{}
+	raw = strings.TrimSpace(raw)
+	if strings.HasSuffix(raw, readOnlySuffix) {
+		scope.ReadOnly = true
+		raw = strings.TrimSuffix(raw, readOnlySuffix)
+	}
+	if raw == allTenantsWildcard {
+		scope.AllTenants = true
+		return scope, nil
+	}
+	for _, tenant := range strings.Split(raw, tenantSeparator) {
+		tenant = strings.TrimSpace(tenant)
+		if !tenantPattern.MatchString(tenant) {
+			return clientauth.AccessScope{}, errors.New("tenants must be * or a | separated list of 1 to 128 characters from A-Z a-z 0-9 . _ -")
+		}
+		scope.Tenants = append(scope.Tenants, tenant)
+	}
+	return scope, nil
 }
