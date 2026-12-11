@@ -17,8 +17,8 @@ locals {
       access_log_retention_days     = var.access_log_retention_days
       backup_request_timeout        = var.backup_request_timeout
       container_memory_limit        = var.container_memory_limit
+      data_disk_device              = local.data_disk_attached ? "/dev/disk/by-id/google-${var.name}-data" : ""
     })
-    data_disk_device = local.data_disk_attached ? "/dev/disk/by-id/google-${var.name}-data" : ""
   })
 }
 

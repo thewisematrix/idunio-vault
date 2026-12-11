@@ -105,7 +105,7 @@ case "$config" in
 esac
 case "$last_arg" in
   */master-keys/versions/*)
-    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" "{\"payload\":{\"data\":\"bWstMjAyNi0xMjpURVNUIn0=\"}}"; fi
+    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" \"{\\\"payload\\\":{\\\"data\\\":\\\"bWstMjAyNi0xMjpURVNU\\\"}}\"; fi
     ;;
   *tls-certificate*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\"}}" ;;
   *tls-private-key*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t\"}}" ;;
