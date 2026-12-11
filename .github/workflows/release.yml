@@ -80,64 +80,88 @@ jobs:
           tags: ${{ env.IMAGE }}:scan-arm64
           cache-from: type=gha,scope=idunio-vault
           cache-to: type=gha,mode=max,scope=idunio-vault
-      - name: Scan linux/amd64 for the release notes (aquasecurity/trivy-action v0.36.0)
+      - name: Block linux/amd64 on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-amd64
           scanners: vuln
           ignore-unfixed: true
           severity: ${{ env.TRIVY_SEVERITY }}
           exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Block linux/arm64 on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}:scan-arm64
+          scanners: vuln
+          ignore-unfixed: true
+          severity: ${{ env.TRIVY_SEVERITY }}
+          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Write the linux/amd64 JSON report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}:scan-amd64
+          scanners: vuln
+          exit-code: "0"
           format: json
           output: scan/trivy-linux-amd64.json
-      - name: Scan linux/arm64 for the release notes (aquasecurity/trivy-action v0.36.0)
+      - name: Write the linux/arm64 JSON report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-arm64
           scanners: vuln
-          ignore-unfixed: true
-          severity: ${{ env.TRIVY_SEVERITY }}
-          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          exit-code: "0"
           format: json
           output: scan/trivy-linux-arm64.json
-      - name: Scan linux/amd64 for code scanning (aquasecurity/trivy-action v0.36.0)
+      - name: Write the linux/amd64 SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-amd64
           scanners: vuln
           ignore-unfixed: true
-          severity: ${{ env.TRIVY_SEVERITY }}
-          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          exit-code: "0"
           format: sarif
           output: scan/trivy-linux-amd64.sarif
-      - name: Scan linux/arm64 for code scanning (aquasecurity/trivy-action v0.36.0)
+      - name: Write the linux/arm64 SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-arm64
           scanners: vuln
           ignore-unfixed: true
-          severity: ${{ env.TRIVY_SEVERITY }}
-          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          exit-code: "0"
           format: sarif
           output: scan/trivy-linux-arm64.sarif
       - name: Upload the linux/amd64 scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
         with:
           sarif_file: scan/trivy-linux-amd64.sarif
           category: image-linux-amd64
       - name: Upload the linux/arm64 scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
         with:
           sarif_file: scan/trivy-linux-arm64.sarif
@@ -146,7 +170,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-amd64
           scanners: ""
@@ -156,7 +180,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:scan-arm64
           scanners: ""

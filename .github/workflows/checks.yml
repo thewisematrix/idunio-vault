@@ -124,20 +124,33 @@ jobs:
           tags: ${{ env.IMAGE }}:check
           cache-from: type=gha,scope=idunio-vault
           cache-to: type=gha,mode=max,scope=idunio-vault
-      - name: Scan the image (aquasecurity/trivy-action v0.36.0)
+       - name: Block on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: image
           image-ref: ${{ env.IMAGE }}:check
           scanners: vuln
           ignore-unfixed: true
           severity: ${{ env.TRIVY_SEVERITY }}
           exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Write the SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}:check
+          scanners: vuln
+          ignore-unfixed: true
+          exit-code: "0"
           format: sarif
           output: trivy-image.sarif
       - name: Upload the scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
         with:
           sarif_file: trivy-image.sarif
@@ -153,19 +166,31 @@ jobs:
     steps:
       - name: Checkout (actions/checkout v7.0.1)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Scan the Dockerfile and the Terraform modules (aquasecurity/trivy-action v0.36.0)
+      - name: Block on HIGH or CRITICAL misconfigurations (aquasecurity/trivy-action v0.36.0)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
-          cache: false
+          cache: true
           scan-type: config
           scan-ref: .
           scanners: misconfig
           severity: ${{ env.TRIVY_SEVERITY }}
           exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Write the SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: config
+          scan-ref: .
+          scanners: misconfig
+          exit-code: "0"
           format: sarif
           output: trivy-config.sarif
       - name: Upload the scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
         uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
         with:
           sarif_file: trivy-config.sarif
