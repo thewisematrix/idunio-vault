@@ -39,6 +39,7 @@ resource "aws_instance" "vault" {
   instance_type               = var.instance_type
   iam_instance_profile        = aws_iam_instance_profile.instance.name
   subnet_id                   = var.create_vpc ? aws_subnet.vault[0].id : null
+  availability_zone           = var.create_vpc ? null : local.availability_zone
   vpc_security_group_ids      = [aws_security_group.vault.id]
   associate_public_ip_address = var.assign_public_ip
   user_data                   = local.user_data

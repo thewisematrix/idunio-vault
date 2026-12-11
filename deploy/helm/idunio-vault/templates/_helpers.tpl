@@ -41,7 +41,7 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
 {{- end }}
 
 {{- define "idunio-vault.dataVolumeClaimName" -}}
-{{- printf "%s-idunio-vault-0" (include "idunio-vault.fullname" .) }}
+{{- printf "%s-data-0" (include "idunio-vault.fullname" .) }}
 {{- end }}
 
 {{- define "idunio-vault.environment" -}}
