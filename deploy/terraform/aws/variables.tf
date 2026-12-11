@@ -68,6 +68,16 @@ variable "allowed_cidrs" {
   }
 }
 
+variable "allowed_egress_cidrs" {
+  description = "CIDR blocks the instance may reach over HTTPS (TCP 443): the bucket, Secrets Manager, the image registry and the OS package mirrors. Use a proxy or endpoint CIDR to keep it narrow; 0.0.0.0/0 opens HTTPS to the whole internet. No other outbound port is open."
+  type        = list(string)
+
+  validation {
+    condition     = length(var.allowed_egress_cidrs) > 0
+    error_message = "allowed_egress_cidrs must contain at least one CIDR block."
+  }
+}
+
 variable "assign_public_ip" {
   description = "Give the instance a public IP. The vault always serves TLS."
   type        = bool

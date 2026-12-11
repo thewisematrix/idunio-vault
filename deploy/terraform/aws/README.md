@@ -26,7 +26,7 @@ every value between `<` and `>`, and `terraform plan`.
 |---|---|
 | S3 bucket | versioning on, public access blocked, ACLs disabled, bucket policy denying requests without TLS, default encryption `AES256` (SSE-S3) or `aws:kms` when `backup_kms_key_arn` is set, incomplete multipart uploads aborted after 7 days, non-current versions expired after `noncurrent_version_expiration_days`, optional Object Lock in governance mode |
 | IAM role and instance profile | `secretsmanager:GetSecretValue` on the master keys secret (and the TLS secrets) only, `s3` on the bucket prefix only without `s3:DeleteObjectVersion`, no `kms:*` unless you set a KMS key |
-| Security group | inbound TCP `8080` from `allowed_cidrs` only, no SSH, all outbound |
+| Security group | inbound TCP `8080` from `allowed_cidrs` only, no SSH; outbound only TCP `443` to `allowed_egress_cidrs` |
 | EC2 Amazon Linux 2023 | IMDSv2 required, root EBS encrypted, optional data EBS encrypted on `/data` with `prevent_destroy` |
 | `idunio-vault.service` | systemd unit that fetches the secrets as files, mounts the data disk, prepares TLS and runs the container with `--read-only --cap-drop=ALL --security-opt=no-new-privileges` |
 
@@ -141,6 +141,7 @@ public keys and limits only, never the master key.
 | `create_vpc` | required | `true` to create a VPC, `false` to use the default VPC of the region |
 | `vpc_cidr`, `private_subnet_cidr`, `public_subnet_cidr` | required | CIDRs of the created VPC and subnets |
 | `allowed_cidrs` | required | CIDRs allowed on port 8080 |
+| `allowed_egress_cidrs` | required | CIDRs the instance may reach on TCP 443 (bucket, Secrets Manager, image registry, OS mirrors) |
 | `assign_public_ip` | required | public IP; removes the NAT gateway and the VPC endpoints |
 | `image` | required | `ghcr.io/thewisematrix/idunio-vault@sha256:<digest>` |
 | `ami_id` | required | one specific Amazon Linux 2023 arm64 AMI |

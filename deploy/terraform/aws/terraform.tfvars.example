@@ -14,6 +14,7 @@ vpc_cidr           = "<CIDR block of the created VPC>"
 private_subnet_cidr = "<CIDR block of the created private subnet>"
 public_subnet_cidr  = "<CIDR block of the created public subnet>"
 allowed_cidrs     = ["<CIDR block allowed to reach the vault>"]
+allowed_egress_cidrs = ["<CIDR block the instance may reach over HTTPS>"]
 assign_public_ip  = <true or false>
 
 backup_bucket_name = "<globally unique bucket name>"
