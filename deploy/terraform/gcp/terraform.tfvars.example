@@ -1,0 +1,20 @@
+project_id  = "REPLACE_WITH_YOUR_PROJECT_ID"
+gcp_region  = "us-central1"
+gcp_zone    = "us-central1-a"
+name        = "idunio-vault"
+image_tag   = "latest"
+
+allowed_cidrs    = ["10.0.0.0/8"]
+assign_public_ip = false
+allow_iap_ssh    = false
+
+backup_bucket_name = "REPLACE_WITH_A_GLOBALLY_UNIQUE_BUCKET_NAME"
+backup_prefix      = "idunio-vault"
+bucket_location    = "US"
+
+master_keys_secret_name   = "idunio-vault-master-keys"
+access_tokens_secret_name = "idunio-vault-access-tokens"
+
+machine_type       = "e2-small"
+data_disk_size_gb  = 20
+boot_disk_size_gb  = 20

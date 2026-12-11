@@ -1,0 +1,23 @@
+[Unit]
+Description=Idunio Vault
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Environment=VAULT_MASTER_KEYS_SECRET_ID=${master_keys_secret_id}
+Environment=VAULT_ACCESS_TOKENS_SECRET_ID=${access_tokens_secret_id}
+%{ if tls_enabled }
+Environment=VAULT_TLS_CERTIFICATE_SECRET_ID=${tls_certificate_secret_id}
+Environment=VAULT_TLS_PRIVATE_KEY_SECRET_ID=${tls_private_key_secret_id}
+%{ endif }
+Environment=VAULT_BACKUP_URL=${backup_url}
+ExecStartPre=/usr/local/bin/idunio-vault-fetch-secrets
+ExecStartPre=-/usr/bin/docker stop idunio-vault
+ExecStart=/usr/bin/docker run --rm --name idunio-vault --env-file /etc/idunio-vault/vault.env --publish 8080:8080 --volume /var/lib/idunio-vault:/data %{ if tls_enabled }--volume /etc/idunio-vault/tls:/etc/idunio-vault/tls:ro %{ endif }--log-opt max-size=10m --log-opt max-file=3 ${image} serve
+ExecStop=/usr/bin/docker stop idunio-vault
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
