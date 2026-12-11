@@ -23,9 +23,10 @@ func NewTargets(ctx context.Context, cfg config.Config) (Targets, error) {
 	switch cfg.Backup.Scheme {
 	case config.BackupSchemeS3:
 		objects, err := objectstore.NewS3ObjectStore(ctx, objectstore.S3Options{
-			Bucket:   cfg.Backup.Bucket,
-			Region:   cfg.BackupRegion,
-			Endpoint: cfg.BackupEndpoint,
+			Bucket:              cfg.Backup.Bucket,
+			Region:              cfg.BackupRegion,
+			Endpoint:            cfg.BackupEndpoint,
+			ExpectedBucketOwner: cfg.BackupExpectedBucketOwner,
 		})
 		if err != nil {
 			return Targets{}, err
@@ -33,10 +34,14 @@ func NewTargets(ctx context.Context, cfg config.Config) (Targets, error) {
 		replicaClient := litestreams3.NewReplicaClient()
 		replicaClient.Bucket = cfg.Backup.Bucket
 		replicaClient.Path = databasePath
-		replicaClient.Region = cfg.BackupRegion
+		replicaClient.Region = objects.Region()
 		replicaClient.Endpoint = cfg.BackupEndpoint
 		replicaClient.ForcePathStyle = cfg.BackupEndpoint != ""
-		return Targets{Objects: objects, ObjectPrefix: cfg.Backup.Prefix, DatabaseReplicaClient: replicaClient}, nil
+		return Targets{
+			Objects:               objectstore.WithRequestTimeout(objects, cfg.BackupRequestTimeout),
+			ObjectPrefix:          cfg.Backup.Prefix,
+			DatabaseReplicaClient: replicaClient,
+		}, nil
 	case config.BackupSchemeGCS:
 		objects, err := objectstore.NewGCSObjectStore(ctx, cfg.Backup.Bucket)
 		if err != nil {
@@ -45,7 +50,11 @@ func NewTargets(ctx context.Context, cfg config.Config) (Targets, error) {
 		replicaClient := litestreamgs.NewReplicaClient()
 		replicaClient.Bucket = cfg.Backup.Bucket
 		replicaClient.Path = databasePath
-		return Targets{Objects: objects, ObjectPrefix: cfg.Backup.Prefix, DatabaseReplicaClient: replicaClient}, nil
+		return Targets{
+			Objects:               objectstore.WithRequestTimeout(objects, cfg.BackupRequestTimeout),
+			ObjectPrefix:          cfg.Backup.Prefix,
+			DatabaseReplicaClient: replicaClient,
+		}, nil
 	default:
 		return Targets{}, fmt.Errorf("unsupported backup scheme %q", cfg.Backup.Scheme)
 	}

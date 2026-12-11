@@ -6,13 +6,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 )
 
 type DatabaseReplication struct {
 	store        *litestream.Store
+	database     *litestream.DB
 	databasePath string
+	startedAt    time.Time
+}
+
+type ReplicationHealth struct {
+	StartedAt        time.Time
+	LastSuccessfulAt time.Time
+	SinceLastSuccess time.Duration
+	Healthy          bool
 }
 
 func RestoreDatabase(ctx context.Context, replicaClient litestream.ReplicaClient, databasePath string) (restored bool, err error) {
@@ -40,6 +50,7 @@ func removeStaleDatabaseCompanions(databasePath string) error {
 	companions := []string{
 		databasePath + "-wal",
 		databasePath + "-shm",
+		databasePath + ".tmp",
 		litestream.TXIDPath(databasePath),
 		filepath.Join(directory, "."+file+litestream.MetaDirSuffix),
 	}
@@ -58,7 +69,7 @@ func StartDatabaseReplication(ctx context.Context, replicaClient litestream.Repl
 	if err := replicationStore.Open(ctx); err != nil {
 		return nil, fmt.Errorf("start database replication: %w", err)
 	}
-	return &DatabaseReplication{store: replicationStore, databasePath: databasePath}, nil
+	return &DatabaseReplication{store: replicationStore, database: database, databasePath: databasePath, startedAt: time.Now()}, nil
 }
 
 func (r *DatabaseReplication) SyncNow(ctx context.Context) error {
@@ -66,6 +77,27 @@ func (r *DatabaseReplication) SyncNow(ctx context.Context) error {
 		return fmt.Errorf("sync database replica: %w", err)
 	}
 	return nil
+}
+
+func (r *DatabaseReplication) ForceSnapshot(ctx context.Context) error {
+	if err := r.SyncNow(ctx); err != nil {
+		return err
+	}
+	if _, err := r.database.Snapshot(ctx); err != nil {
+		return fmt.Errorf("write a new database snapshot to the replica: %w", err)
+	}
+	return nil
+}
+
+func (r *DatabaseReplication) Health(now time.Time, maximumSilence time.Duration) ReplicationHealth {
+	health := ReplicationHealth{StartedAt: r.startedAt, LastSuccessfulAt: r.database.LastSuccessfulSyncAt()}
+	reference := health.LastSuccessfulAt
+	if reference.IsZero() {
+		reference = r.startedAt
+	}
+	health.SinceLastSuccess = now.Sub(reference)
+	health.Healthy = health.SinceLastSuccess <= maximumSilence
+	return health
 }
 
 func (r *DatabaseReplication) Close(ctx context.Context) error {
