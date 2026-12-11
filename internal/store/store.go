@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -68,12 +67,13 @@ func Open(ctx context.Context, databasePath string) (*Store, error) {
 }
 
 func dataSourceName(databasePath string) string {
-	query := url.Values{}
-	query.Add("_pragma", "busy_timeout("+strconv.FormatInt(busyTimeout.Milliseconds(), 10)+")")
-	query.Add("_pragma", "journal_mode(wal)")
-	query.Add("_pragma", "synchronous(full)")
-	query.Add("_pragma", "foreign_keys(1)")
-	return "file:" + databasePath + "?" + query.Encode()
+	pragmas := []string{
+		"busy_timeout(" + strconv.FormatInt(busyTimeout.Milliseconds(), 10) + ")",
+		"journal_mode(wal)",
+		"synchronous(full)",
+		"foreign_keys(1)",
+	}
+	return "file:" + databasePath + "?_pragma=" + strings.Join(pragmas, "&_pragma=")
 }
 
 func FormatTimestamp(moment time.Time) string {
