@@ -28,24 +28,30 @@ Do these two steps once, before the first release.
 ## What runs on every pull request
 
 [`checks.yml`](../.github/workflows/checks.yml) runs on every pull request,
-and again on every push to `master` as the first step of the release, in five
-parallel jobs:
+in six parallel jobs. `master` only accepts a pull request with all six green
+and up to date, so the release does not run them again:
 
 | Job | What it checks |
 |---|---|
 | Go | `gofmt` is clean, `go mod tidy` changes nothing, `go vet ./...`, `go test -race ./...` |
 | govulncheck | Known vulnerabilities in the Go modules and the standard library |
 | Terraform | `terraform fmt -check -recursive`, then `terraform init -backend=false` and `terraform validate` in `deploy/terraform/aws` and `deploy/terraform/gcp` |
-| VM scripts | `deploy/terraform/aws/scripts/smoke-test-vm-scripts.sh` and `deploy/terraform/gcp/scripts/smoke-test-vm-scripts.sh` |
-| Docker | `docker build` with Buildx for `linux/amd64` and `linux/arm64`, without pushing |
+| VM script smoke tests | `deploy/terraform/aws/scripts/smoke-test-vm-scripts.sh` and `deploy/terraform/gcp/scripts/smoke-test-vm-scripts.sh` |
+| Docker build and scan | `docker build` for `linux/amd64`, then a Trivy scan of the image |
+| Config scan | Trivy on the `Dockerfile` and both Terraform modules for misconfiguration |
+
+Both scans fail on a `HIGH` or `CRITICAL` finding, and the image scan only
+counts vulnerabilities that have a fix. Their results also go to **Security**,
+**Code scanning**, on every pull request. A finding that is a known false
+positive goes into `.trivyignore` with its ID.
 
 A new push to the same pull request cancels the run that was still going.
 
 ## Release a version
 
 There is no tag to push. A version comes out of the merge: every push to
-`master` runs [`release.yml`](../.github/workflows/release.yml), which runs the
-checks, reads the commits since the last release and decides the next number
+`master` runs [`release.yml`](../.github/workflows/release.yml), which reads
+the commits since the last release and decides the next number
 from their [Conventional Commits](https://www.conventionalcommits.org/) prefix.
 
 What counts is the prefix of each commit on `master`, which is the pull request
@@ -69,8 +75,11 @@ title when GitHub squashes or the merge commits carry it:
 So write pull request titles as `feat: ...` or `fix: ...`. The releases only
 run one at a time, in the order the commits reach `master`.
 
-The workflow has five jobs: **Checks**, **Next version**, **Image**, **Binaries**
-and **GitHub Release**. If one fails, re-run it from the failed jobs of the same
+The workflow has four jobs: **Next version**, **Image**, **Binaries** and
+**GitHub Release**. The image is built for each architecture and scanned with
+Trivy under the same rule as the pull request before anything is tagged or
+published: a fixable `HIGH` or `CRITICAL` vulnerability stops the release. If
+one fails, re-run it from the failed jobs of the same
 run: the workflow takes up where it stopped and does not publish twice. The
 tag and the image stay without a GitHub Release until that run finishes, so do
 not start a second release before it does.
@@ -92,7 +101,8 @@ fallback for a run that was lost.
   `checksums.txt` holds their SHA-256 sums and is signed by cosign.
 - **GitHub Release** with the commits grouped as Breaking changes, Features,
   Bug fixes and performance, Security and Dependencies, the link to the full
-  changelog, the digest, the verification commands and the binaries as assets.
+  changelog, the digest, the verification commands, and as assets the binaries,
+  the Trivy report and the CycloneDX SBOM of each architecture.
 
 ## Verify the image
 
