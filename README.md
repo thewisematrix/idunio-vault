@@ -137,6 +137,7 @@ idunio-vault admin provision-tenant acme                    # index, encryption 
 idunio-vault admin list-keys acme                           # metadata only, never key material
 idunio-vault admin get-quarantine-public-key acme
 idunio-vault admin create-next-generation acme encryption   # rotation of one purpose
+idunio-vault admin status                                   # lease, replication, rewrap, disk and warnings
 idunio-vault admin provision-tenant acme --json             # the JSON response of the vault
 ```
 
@@ -297,7 +298,7 @@ Because the tenant, the quarantine key id and the batch id are bound into the se
 
 ## API v1
 
-All bodies and responses are JSON. Responses carry `Cache-Control: no-store` and an `X-Request-Id` header; error bodies repeat the request id. Every route needs a signed request. Routes marked **write** need a client key whose scope ends in `:write`; all others work with a read-only key.
+All bodies and responses are JSON. Responses carry `Cache-Control: no-store` and an `X-Request-Id` header; error bodies repeat the request id. Every `/v1` route needs a signed request; only `/healthz` and `/readyz` are public (see [Health](#health)). Routes marked **write** need a client key whose scope ends in `:write`; all others work with a read-only key.
 
 Identifiers:
 
@@ -335,6 +336,7 @@ Key metadata (no key material) has `key_id`, `tenant`, `purpose`, `generation`, 
 | `POST /v1/tenants/{tenant}/quarantine-keys/unseal` | read | Opens sealed batch keys and returns them sealed to the caller. |
 | `POST /v1/tenants/{tenant}/provision-keys` | **write** | Creates the index, encryption and quarantine keys the tenant lacks. |
 | `POST /v1/tenants/{tenant}/keys/{purpose}/create-next-generation` | **write** | Creates the next generation of one purpose and makes it active. |
+| `GET /v1/status` | **write** | Returns the detailed status of the instance for operators. |
 
 ### Get the active key of a purpose
 
@@ -435,6 +437,38 @@ Creates the next generation of `index`, `encryption` or `quarantine` and makes i
 
 - `201` `{"key": {<metadata>}}`; for `quarantine`, with `public_key`.
 
+### Get the vault status (write)
+
+`GET /v1/status` (no body)
+
+Answers `200` whether or not the instance is ready, so an operator can see why `/readyz` fails; a read-only key gets `403 client_key_is_read_only`.
+
+```json
+{
+  "status": "ready",
+  "instance_lease_held": true,
+  "tenant_key_creation": "available",
+  "database_replication": {
+    "running": true,
+    "healthy": true,
+    "last_successful_sync_at": "2026-12-11T14:03:20Z",
+    "seconds_since_last_success": 2.1
+  },
+  "tenant_keys_needing_rewrap": 0,
+  "pending_commit_markers": 0,
+  "last_access_log_anchor_at": "2026-12-11T14:00:00Z",
+  "data_directory_free_bytes": 52613349376,
+  "warnings": []
+}
+```
+
+- `status`: the same verdict as `/readyz`: `ready`, or `not_ready` with a `reason` (the database is not reachable, this instance does not hold the lease, or the replication is not healthy).
+- `tenant_key_creation`: `available`, or `paused` while the instance cannot renew its lease on the bucket.
+- `database_replication.healthy` is `false` when the replication to the bucket has not succeeded recently; `last_successful_sync_at` and `last_access_log_anchor_at` are absent until the first success.
+- `warnings` lists what needs an operator: lost lease, keys wrapped by an older master key, low disk space, failing replication.
+
+`idunio-vault admin status` prints it as a table, and `idunio-vault admin status --json` prints the JSON.
+
 ### Example with curl and openssl
 
 ```sh
@@ -472,7 +506,7 @@ Every error has the shape `{"error": {"code": "...", "message": "...", "request_
 | 401 | `request_signed_before_vault_start` | The timestamp is earlier than the start of the vault process; sign again. |
 | 401 | `request_nonce_reused` | The nonce was already used. |
 | 403 | `tenant_not_allowed_for_client_key` | The client key is not allowed to use that tenant. |
-| 403 | `client_key_is_read_only` | A key without `:write` tried to provision or create a key. |
+| 403 | `client_key_is_read_only` | A key without `:write` tried to provision or create a key, or to read `/v1/status`. |
 | 404 | `tenant_key_not_provisioned` | The tenant has no key of that purpose; provision it with a `:write` key. |
 | 404 | `tenant_key_not_found` | No such key for that tenant and purpose. |
 | 404 | `route_not_found` | No route for this method and path. |
@@ -491,10 +525,12 @@ Every error has the shape `{"error": {"code": "...", "message": "...", "request_
 
 The listener opens as soon as the process starts, before the restore and the reconciliation.
 
-- `GET /healthz` returns `200 {"status":"alive"}` while the process runs.
-- `GET /readyz` returns `503 {"status":"starting","phase":"..."}` until the start-up finishes, then `200` with details: `instance_lease_held`, `tenant_key_creation` (`available` or `paused`), `database_replication` (`running`, `healthy`, `last_successful_sync_at`, `seconds_since_last_success`), `tenant_keys_needing_rewrap`, `pending_commit_markers`, `last_access_log_anchor_at`, `data_directory_free_bytes` and `warnings`. It returns `503` only when the database is not reachable, so that existing keys stay readable during a bucket outage; monitor `warnings` and `database_replication.healthy`.
+| Method and path | Answer |
+|---|---|
+| `GET /healthz` | `200 {"status":"ok"}` while the process runs. |
+| `GET /readyz` | `200 {"status":"ready"}` only when this instance holds the instance lease on the bucket, its database is open and its database replication to the bucket is healthy; `503 {"status":"not_ready"}` otherwise, including while it starts and after it loses the lease. |
 
-Neither endpoint needs a signature.
+Neither endpoint needs a signature, and neither returns anything else: no phase, lease, replication, disk or warning detail, in the body or in a header. Load balancers decide on the status code alone. An instance that is not ready still answers signed reads from its database, so clients that reach it directly keep their keys during a bucket outage. The start-up phase goes to the log. The details are in the signed [`GET /v1/status`](#get-the-vault-status-write) for a `:write` key (`idunio-vault admin status`): monitor its `warnings` and `database_replication.healthy`.
 
 ## Running the vault
 
@@ -541,7 +577,7 @@ Tenant keys do not change, so client tokens and ciphertexts stay the same. **No 
 1. Generate a new master key and put it **first** in the master keys file, keeping the old one after it: `master-2027-01:<new>,master-2026-12:<old>`.
 2. Stop the vault.
 3. Run `/idunio-vault rewrap-master-key` once with the same configuration (for example `docker run --rm` with the same volume, files and variables, and the command `rewrap-master-key`). It takes the lease (and refuses while another instance holds it), restores and reconciles like `serve`, rewraps every key wrapped by an older master key (writing the new object first, then SQLite), writes a fresh database snapshot to the bucket and releases the lease. Running it again is safe.
-4. Start the vault. `/readyz` reports `tenant_keys_needing_rewrap: 0`.
+4. Start the vault. `idunio-vault admin status` reports `tenant keys needing rewrap 0`.
 5. After the noncurrent object versions and old Litestream snapshots expire (see [Security model and limits](#security-model-and-limits)), remove the old master key and restart. The start-up fails with a clear error if any key still needs it.
 
 ### Checking the access log

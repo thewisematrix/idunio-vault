@@ -1,28 +1,22 @@
 package httpapi
 
 import (
+	"log/slog"
 	"net/http"
 	"sync/atomic"
 )
 
-type startingReport struct {
-	Status string `json:"status"`
-	Phase  string `json:"phase"`
-}
-
 type StartupGate struct {
-	ready atomic.Pointer[http.Handler]
-	phase atomic.Pointer[string]
+	ready  atomic.Pointer[http.Handler]
+	logger *slog.Logger
 }
 
-func NewStartupGate() *StartupGate {
-	gate := &StartupGate{}
-	gate.SetPhase("starting")
-	return gate
+func NewStartupGate(logger *slog.Logger) *StartupGate {
+	return &StartupGate{logger: logger}
 }
 
 func (g *StartupGate) SetPhase(phase string) {
-	g.phase.Store(&phase)
+	g.logger.Info("idunio-vault start-up phase", "phase", phase)
 }
 
 func (g *StartupGate) Open(handler http.Handler) {
@@ -37,11 +31,11 @@ func (g *StartupGate) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	writer.Header().Set("Cache-Control", "no-store")
 	switch {
 	case request.Method == http.MethodGet && request.URL.Path == "/healthz":
-		writeJSON(writer, http.StatusOK, statusResponse{Status: "alive"})
+		writeJSON(writer, http.StatusOK, statusResponse{Status: healthStatusOK})
 	case request.Method == http.MethodGet && request.URL.Path == "/readyz":
-		writeJSON(writer, http.StatusServiceUnavailable, startingReport{Status: "starting", Phase: *g.phase.Load()})
+		writeJSON(writer, http.StatusServiceUnavailable, statusResponse{Status: readinessStatusNotReady})
 	default:
 		writer.Header().Set("Retry-After", "5")
-		writeError(writer, http.StatusServiceUnavailable, "vault_starting", "the vault is still starting ("+*g.phase.Load()+"); retry shortly")
+		writeError(writer, http.StatusServiceUnavailable, "vault_starting", "the vault is still starting; retry shortly")
 	}
 }

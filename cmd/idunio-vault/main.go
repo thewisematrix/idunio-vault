@@ -129,7 +129,7 @@ func serve(ctx context.Context, logger *slog.Logger) error {
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
 	}
-	gate := httpapi.NewStartupGate()
+	gate := httpapi.NewStartupGate(logger)
 	server := &http.Server{
 		Handler:           gate,
 		ReadHeaderTimeout: 10 * time.Second,

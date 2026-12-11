@@ -26,6 +26,10 @@ const (
 	batchItemsPerRateUnit = 50
 	trackedClientKeys     = 10000
 	quarantineKEM         = "DHKEM-X25519-HKDF-SHA256"
+
+	healthStatusOK          = "ok"
+	readinessStatusReady    = "ready"
+	readinessStatusNotReady = "not_ready"
 )
 
 type Readiness func(ctx context.Context) (ready bool, report any)
@@ -189,6 +193,7 @@ func NewHandler(options Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", h.handleReadyz)
+	mux.HandleFunc("GET /v1/status", h.authenticated(h.handleStatus))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/provision-keys", h.authenticated(h.handleProvisionTenantKeys))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/keys", h.authenticated(h.handleListTenantKeys))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/keys/{purpose}/active", h.authenticated(h.handleGetActiveTenantKey))
@@ -274,16 +279,25 @@ func (h *handler) authenticated(next authenticatedHandler) http.HandlerFunc {
 }
 
 func handleHealthz(writer http.ResponseWriter, _ *http.Request) {
-	writeJSON(writer, http.StatusOK, statusResponse{Status: "alive"})
+	writeJSON(writer, http.StatusOK, statusResponse{Status: healthStatusOK})
 }
 
 func (h *handler) handleReadyz(writer http.ResponseWriter, request *http.Request) {
-	ready, report := h.readiness(request.Context())
-	status := http.StatusOK
+	ready, _ := h.readiness(request.Context())
 	if !ready {
-		status = http.StatusServiceUnavailable
+		writeJSON(writer, http.StatusServiceUnavailable, statusResponse{Status: readinessStatusNotReady})
+		return
 	}
-	writeJSON(writer, status, report)
+	writeJSON(writer, http.StatusOK, statusResponse{Status: readinessStatusReady})
+}
+
+func (h *handler) handleStatus(writer http.ResponseWriter, request *http.Request, authenticated authenticatedRequest) {
+	if !authenticated.caller.Scope.CanWrite {
+		writeErrorWithRequestID(writer, request, http.StatusForbidden, "client_key_is_read_only", "the vault status needs a client key whose scope in VAULT_CLIENT_PUBLIC_KEYS ends in :write")
+		return
+	}
+	_, report := h.readiness(request.Context())
+	writeJSON(writer, http.StatusOK, report)
 }
 
 func handleRouteNotFound(writer http.ResponseWriter, _ *http.Request) {

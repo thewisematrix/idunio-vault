@@ -24,11 +24,25 @@ const missingKeyID = "ik_aaaaaaaaaaaaaaaaaaaaaaaaaa"
 func TestHealthAndReadiness(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()
-	health := tv.call("app", http.MethodGet, "/healthz", nil)
-	if health.status != http.StatusOK || !strings.Contains(string(health.body), `"alive"`) {
-		t.Fatalf("healthz: %d %s", health.status, health.body)
+	health, _, err := tv.send("app", http.MethodGet, "/healthz", nil, requestTweaks{unsigned: true})
+	if err != nil || health.status != http.StatusOK || strings.TrimSpace(string(health.body)) != `{"status":"ok"}` {
+		t.Fatalf("healthz: %d %s %v", health.status, health.body, err)
 	}
-	ready := tv.call("app", http.MethodGet, "/readyz", nil)
+	tv.expectReadyz(http.StatusOK, "ready")
+}
+
+func TestStatusNeedsASignedRequestFromAWriteClientKey(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+
+	unsigned, _, err := tv.send("admin", http.MethodGet, "/v1/status", nil, requestTweaks{unsigned: true})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	tv.expectError(unsigned, http.StatusUnauthorized, "signature_headers_missing")
+	tv.expectError(tv.call("app", http.MethodGet, "/v1/status", nil), http.StatusForbidden, "client_key_is_read_only")
+
+	status := tv.call("admin", http.MethodGet, "/v1/status", nil)
 	var report struct {
 		Status              string `json:"status"`
 		InstanceLeaseHeld   bool   `json:"instance_lease_held"`
@@ -36,10 +50,15 @@ func TestHealthAndReadiness(t *testing.T) {
 		DatabaseReplication struct {
 			Running bool `json:"running"`
 		} `json:"database_replication"`
+		TenantKeysNeedingRewrap *int     `json:"tenant_keys_needing_rewrap"`
+		PendingCommitMarkers    *int     `json:"pending_commit_markers"`
+		Warnings                []string `json:"warnings"`
 	}
-	_ = json.Unmarshal(ready.body, &report)
-	if ready.status != http.StatusOK || report.Status != "ready" || !report.InstanceLeaseHeld || report.TenantKeyCreation != "available" || !report.DatabaseReplication.Running {
-		t.Fatalf("readyz: %d %s", ready.status, ready.body)
+	if err := json.Unmarshal(status.body, &report); err != nil {
+		t.Fatalf("status body: %v %s", err, status.body)
+	}
+	if status.status != http.StatusOK || report.Status != "ready" || !report.InstanceLeaseHeld || report.TenantKeyCreation != "available" || !report.DatabaseReplication.Running || report.TenantKeysNeedingRewrap == nil || report.PendingCommitMarkers == nil || report.Warnings == nil {
+		t.Fatalf("status: %d %s", status.status, status.body)
 	}
 }
 
@@ -705,16 +724,40 @@ func TestLeaseLossPausesCreationButNotReads(t *testing.T) {
 	tv.provision("acme")
 	acme := tv.getActive("app", "acme", "index")
 
+	tv.expectReadyz(http.StatusOK, "ready")
+
 	tv.faults.failLeaseRenewals.Store(true)
 	waitUntil(t, func() bool { return tv.instance.Service.CreationsPaused() })
 	tv.expectError(tv.call("admin", http.MethodPost, "/v1/tenants/acme/keys/index/create-next-generation", nil), http.StatusServiceUnavailable, "tenant_key_creation_paused")
 	if read := tv.getKey("app", "acme", "index", acme.KeyID); !bytes.Equal(read.material, acme.material) {
 		t.Fatal("reads failed while the lease was lost")
 	}
+	tv.expectReadyz(http.StatusServiceUnavailable, "not_ready")
+	status := tv.call("admin", http.MethodGet, "/v1/status", nil)
+	var report struct {
+		Status            string `json:"status"`
+		Reason            string `json:"reason"`
+		InstanceLeaseHeld bool   `json:"instance_lease_held"`
+	}
+	if err := json.Unmarshal(status.body, &report); err != nil || status.status != http.StatusOK || report.Status != "not_ready" || report.InstanceLeaseHeld || !strings.Contains(report.Reason, "lease") {
+		t.Fatalf("status without the lease: %d %s", status.status, status.body)
+	}
 
 	tv.faults.failLeaseRenewals.Store(false)
 	waitUntil(t, func() bool { return !tv.instance.Service.CreationsPaused() })
+	tv.expectReadyz(http.StatusOK, "ready")
 	tv.createNextGeneration("acme", "index")
+}
+
+func (tv *testVault) expectReadyz(expectedCode int, expectedStatus string) {
+	tv.t.Helper()
+	ready, _, err := tv.send("app", http.MethodGet, "/readyz", nil, requestTweaks{unsigned: true})
+	if err != nil {
+		tv.t.Fatalf("readyz: %v", err)
+	}
+	if ready.status != expectedCode || strings.TrimSpace(string(ready.body)) != `{"status":"`+expectedStatus+`"}` {
+		tv.t.Fatalf("readyz: %d %s, want %d {\"status\":%q}", ready.status, ready.body, expectedCode, expectedStatus)
+	}
 }
 
 func TestLeaseTakeoverStopsTheInstance(t *testing.T) {

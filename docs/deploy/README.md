@@ -15,8 +15,12 @@ network, the bucket, the image digest, the machine sizes and the names of your
 secrets. No file holds a bucket, an endpoint or an address of anyone's
 environment.
 
-Port `8080`. Health: `GET /healthz` (alive) and `GET /readyz` (ready: the
-database is open, the restore finished and the backup is configured). The
+Port `8080`. Health: `GET /healthz` (`{"status":"ok"}` while the process runs)
+and `GET /readyz` (`200 {"status":"ready"}` only when the instance holds the
+lease on the bucket, its database is open and its replication is healthy,
+`503 {"status":"not_ready"}` otherwise). Both are public and
+return nothing else; the details are in the signed `GET /v1/status`
+(`idunio-vault admin status` with a `:write` client key). The
 process runs as a non-root user (UID `65532`) and reads and writes only
 `/data` and `/tmp`.
 
@@ -101,7 +105,8 @@ maintenance window: clients keep serving with the keys they already hold (see
    `docker compose stop vault && docker compose run --rm vault rewrap-master-key`
    with Compose, `systemctl stop idunio-vault` followed by the same container
    with the command `rewrap-master-key` on a VM.
-4. Start the vault and wait for `/readyz` to report `tenant_keys_needing_rewrap: 0`.
+4. Start the vault and wait for `idunio-vault admin status` to report
+   `tenant keys needing rewrap 0`.
 5. Remove the old key, restart, and wait for `/readyz`.
 6. Retire the old wrapping in the bucket. The previous object versions still
    hold tenant keys wrapped by the old key: the bucket deletes them after the

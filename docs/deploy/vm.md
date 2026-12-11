@@ -180,8 +180,12 @@ docker compose logs -f
 curl --cacert tls/ca.crt -fsS https://127.0.0.1:8080/readyz
 ```
 
-`/healthz` answers when the process is alive. `/readyz` answers when the
-database is open and the backup is configured.
+`/healthz` answers `{"status":"ok"}` when the process is alive. `/readyz`
+answers `{"status":"ready"}` only when the instance holds the lease on the
+bucket, the database is open and its replication is healthy,
+`503 {"status":"not_ready"}` otherwise. For the details (lease,
+replication, rewrap, disk, warnings) run `idunio-vault admin status` with a
+`:write` client key.
 
 ## 6. Restore
 
