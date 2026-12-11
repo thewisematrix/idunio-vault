@@ -35,8 +35,8 @@ resource "google_storage_bucket" "backup" {
       type = "DeleteObject"
     }
     condition {
-      age       = var.noncurrent_version_expiration_days
-      with_state = ["ARCHIVED"]
+      age        = var.noncurrent_version_expiration_days
+      with_state = "ARCHIVED"
     }
   }
 }

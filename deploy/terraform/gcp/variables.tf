@@ -112,7 +112,7 @@ variable "tls_private_key_secret_name" {
   default     = null
 
   validation {
-    condition = (var.tls_private_key_secret_name == null) == (var.tls_certificate_secret_name == null)
+    condition     = (var.tls_private_key_secret_name == null) == (var.tls_certificate_secret_name == null)
     error_message = "Set tls_certificate_secret_name and tls_private_key_secret_name together."
   }
 }

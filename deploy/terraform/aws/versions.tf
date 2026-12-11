@@ -14,9 +14,9 @@ provider "aws" {
 
   default_tags {
     tags = {
-      "managed-by"        = "terraform"
-      "repository"        = "thewisematrix/idunio-vault"
-      "terraform-module"  = "deploy/terraform/aws"
+      "managed-by"       = "terraform"
+      "repository"       = "thewisematrix/idunio-vault"
+      "terraform-module" = "deploy/terraform/aws"
     }
   }
 }

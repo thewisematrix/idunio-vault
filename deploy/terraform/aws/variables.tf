@@ -54,7 +54,7 @@ variable "public_subnet_cidr" {
 }
 
 variable "availability_zone" {
-  description = "Availability zone for the instance. When null, the first zone of the region is used."
+  description = "Availability zone for the instance and the data volume."
   type        = string
 }
 
@@ -117,7 +117,7 @@ variable "tls_private_key_secret_arn" {
   default     = null
 
   validation {
-    condition = (var.tls_private_key_secret_arn == null) == (var.tls_certificate_secret_arn == null)
+    condition     = (var.tls_private_key_secret_arn == null) == (var.tls_certificate_secret_arn == null)
     error_message = "Set tls_certificate_secret_arn and tls_private_key_secret_arn together."
   }
 }

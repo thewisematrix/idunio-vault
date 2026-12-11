@@ -14,8 +14,8 @@ output "instance_nat_ip" {
 }
 
 output "vault_endpoint" {
-  description = "Base URL of the vault: http or https depending on the TLS secrets, followed by the internal IP and port 8080."
-  value       = "${local.tls_enabled ? "https" : "http"}://${google_compute_instance.vault.network_interface[0].network_ip}:8080"
+  description = "Base URL of the vault, HTTPS, followed by the internal IP and port 8080."
+  value       = "https://${google_compute_instance.vault.network_interface[0].network_ip}:8080"
 }
 
 output "backup_bucket_name" {

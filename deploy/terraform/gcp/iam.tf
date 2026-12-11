@@ -1,5 +1,5 @@
-data "google_project_service_account" "gcs" {
-  project = var.project_id
+data "google_project" "current" {
+  project_id = var.project_id
 }
 
 resource "google_project_iam_custom_role" "vault_backup_writer" {
@@ -61,7 +61,7 @@ resource "google_kms_crypto_key_iam_member" "gcs" {
 
   crypto_key_id = var.backup_kms_key
   role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
-  member        = "serviceAccount:${data.google_project_service_account.gcs.email}"
+  member        = "serviceAccount:service-${data.google_project.current.number}@gs-project-accounts.iam.gserviceaccount.com"
 }
 
 resource "google_secret_manager_secret_iam_member" "master_keys" {

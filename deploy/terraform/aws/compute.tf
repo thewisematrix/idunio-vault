@@ -1,23 +1,23 @@
 locals {
   user_data = templatefile("${path.module}/user-data.tftpl", {
-    fetch_secrets_script = file("${path.module}/scripts/fetch-secrets.sh")
+    fetch_secrets_script   = file("${path.module}/scripts/fetch-secrets.sh")
     mount_data_disk_script = file("${path.module}/scripts/mount-data-disk.sh")
-    generate_tls_script = file("${path.module}/scripts/generate-tls.sh")
-    systemd_unit = templatefile("${path.module}/idunio-vault.service.tftpl", {
-      image                      = var.image
-      data_disk_attached         = local.data_disk_attached
-      generated_tls              = local.generated_tls
-      aws_region                 = local.region
-      master_keys_secret_arn     = var.master_keys_secret_arn
-      client_public_keys         = var.client_public_keys
-      tls_certificate_secret_arn = var.tls_certificate_secret_arn
-      tls_private_key_secret_arn = var.tls_private_key_secret_arn
+    generate_tls_script    = file("${path.module}/scripts/generate-tls.sh")
+    systemd_unit           = templatefile("${path.module}/idunio-vault.service.tftpl", {
+      image                         = var.image
+      data_disk_attached            = local.data_disk_attached
+      generated_tls                 = local.generated_tls
+      aws_region                    = local.region
+      master_keys_secret_arn        = var.master_keys_secret_arn
+      client_public_keys            = var.client_public_keys
+      tls_certificate_secret_arn    = var.tls_certificate_secret_arn
+      tls_private_key_secret_arn    = var.tls_private_key_secret_arn
       tls_subject_alternative_names = join(" ", var.tls_subject_alternative_names)
-      backup_url                 = local.backup_url
-      rate_limit_per_second      = var.rate_limit_per_second
-      access_log_retention_days  = var.access_log_retention_days
-      backup_request_timeout     = var.backup_request_timeout
-      container_memory_limit     = var.container_memory_limit
+      backup_url                    = local.backup_url
+      rate_limit_per_second         = var.rate_limit_per_second
+      access_log_retention_days     = var.access_log_retention_days
+      backup_request_timeout        = var.backup_request_timeout
+      container_memory_limit        = var.container_memory_limit
     })
   })
 }

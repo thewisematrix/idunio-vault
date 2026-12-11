@@ -14,8 +14,8 @@ output "instance_public_ip" {
 }
 
 output "vault_endpoint" {
-  description = "Base URL of the vault: http or https depending on the TLS secrets, followed by the private IP and port 8080."
-  value       = "${local.tls_enabled ? "https" : "http"}://${aws_instance.vault.private_ip}:8080"
+  description = "Base URL of the vault, HTTPS, followed by the private IP and port 8080."
+  value       = "https://${aws_instance.vault.private_ip}:8080"
 }
 
 output "backup_bucket_name" {

@@ -155,12 +155,12 @@ resource "aws_security_group" "secrets_manager_endpoint" {
 resource "aws_vpc_endpoint" "secrets_manager" {
   count = var.create_vpc && !local.public_path ? 1 : 0
 
-  vpc_id                = aws_vpc.vault[0].id
-  service_name          = "com.amazonaws.${local.region}.secretsmanager"
-  vpc_endpoint_type     = "Interface"
-  subnet_ids            = [aws_subnet.vault[0].id]
-  security_group_ids    = [aws_security_group.secrets_manager_endpoint[0].id]
-  private_dns_enabled   = true
+  vpc_id              = aws_vpc.vault[0].id
+  service_name        = "com.amazonaws.${local.region}.secretsmanager"
+  vpc_endpoint_type   = "Interface"
+  subnet_ids          = [aws_subnet.vault[0].id]
+  security_group_ids  = [aws_security_group.secrets_manager_endpoint[0].id]
+  private_dns_enabled = true
 
   tags = {
     Name = "${var.name}-secrets-manager"

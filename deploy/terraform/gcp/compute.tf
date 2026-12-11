@@ -3,12 +3,12 @@ locals {
     fetch_secrets_script   = file("${path.module}/scripts/fetch-secrets.sh")
     mount_data_disk_script = file("${path.module}/scripts/mount-data-disk.sh")
     generate_tls_script    = file("${path.module}/scripts/generate-tls.sh")
-    systemd_unit           = templatefile("${path.module}/idunio-vault.service.tftpl", {
+    systemd_unit = templatefile("${path.module}/idunio-vault.service.tftpl", {
       image                         = var.image
       data_disk_attached            = local.data_disk_attached
       generated_tls                 = local.generated_tls
-      master_keys_secret_id     = local.secret_ids.master_keys
-      client_public_keys             = var.client_public_keys
+      master_keys_secret_id         = local.secret_ids.master_keys
+      client_public_keys            = var.client_public_keys
       tls_certificate_secret_id     = local.secret_ids.tls_certificate
       tls_private_key_secret_id     = local.secret_ids.tls_private_key
       tls_subject_alternative_names = join(" ", var.tls_subject_alternative_names)
