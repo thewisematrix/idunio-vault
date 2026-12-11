@@ -24,7 +24,7 @@ func TestStartupGateAnswersHealthAndRefusesTheAPIUntilOpened(t *testing.T) {
 		t.Fatalf("readyz while starting: %d %s", ready.Code, ready.Body.String())
 	}
 	api := httptest.NewRecorder()
-	gate.ServeHTTP(api, httptest.NewRequest(http.MethodPost, "/v1/tenants/acme/data-keys", nil))
+	gate.ServeHTTP(api, httptest.NewRequest(http.MethodPost, "/v1/tenants/acme/provision-keys", nil))
 	if api.Code != http.StatusServiceUnavailable || !strings.Contains(api.Body.String(), "vault_starting") {
 		t.Fatalf("API while starting: %d %s", api.Code, api.Body.String())
 	}

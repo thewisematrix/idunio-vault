@@ -11,12 +11,12 @@ func fakeMasterKey(id string, fill byte) MasterKey {
 	return MasterKey{ID: id, Material: bytes.Repeat([]byte{fill}, MasterKeySize)}
 }
 
-func fakeDataKey() []byte {
-	return bytes.Repeat([]byte{0x5a}, 64)
+func fakeTenantKey() []byte {
+	return bytes.Repeat([]byte{0x5a}, 32)
 }
 
 func currentContext() WrapContext {
-	return WrapContext{KeyID: "dk_one", Tenant: "acme", Generation: 3, CreatedAt: "2026-12-11T10:00:00.000000000Z", Format: WrapFormatCurrent}
+	return WrapContext{KeyID: "ek_one", Tenant: "acme", Purpose: "encryption", Generation: 3, CreatedAt: "2026-12-11T10:00:00.000000000Z", Format: WrapFormatCurrent}
 }
 
 func TestWrapAndUnwrapRoundTrip(t *testing.T) {
@@ -24,56 +24,46 @@ func TestWrapAndUnwrapRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewKeyring: %v", err)
 	}
-	wrapped, masterKeyID, err := keyring.Wrap(fakeDataKey(), currentContext())
+	wrapped, masterKeyID, err := keyring.Wrap(fakeTenantKey(), currentContext())
 	if err != nil {
 		t.Fatalf("Wrap: %v", err)
 	}
 	if masterKeyID != "current" {
 		t.Fatalf("wrapped with %q, want the first master key", masterKeyID)
 	}
-	if bytes.Contains(wrapped, fakeDataKey()) {
-		t.Fatal("wrapped key contains the plaintext data key")
+	if bytes.Contains(wrapped, fakeTenantKey()) {
+		t.Fatal("wrapped key contains the plaintext tenant key")
 	}
 	unwrapped, err := keyring.Unwrap(wrapped, masterKeyID, currentContext())
 	if err != nil {
 		t.Fatalf("Unwrap: %v", err)
 	}
-	if !bytes.Equal(unwrapped, fakeDataKey()) {
+	if !bytes.Equal(unwrapped, fakeTenantKey()) {
 		t.Fatal("unwrapped key differs from the original")
 	}
 }
 
-func TestWrapRefusesLegacyFormat(t *testing.T) {
+func TestWrapRefusesUnknownFormat(t *testing.T) {
 	keyring, _ := NewKeyring([]MasterKey{fakeMasterKey("current", 1)})
-	legacy := currentContext()
-	legacy.Format = WrapFormatLegacy
-	if _, _, err := keyring.Wrap(fakeDataKey(), legacy); !errors.Is(err, ErrUnsupportedWrapFormat) {
-		t.Fatalf("got %v, want ErrUnsupportedWrapFormat", err)
-	}
-}
-
-func TestUnwrapAcceptsLegacyFormat(t *testing.T) {
-	keyring, _ := NewKeyring([]MasterKey{fakeMasterKey("current", 1)})
-	legacy := WrapContext{KeyID: "dk_one", Tenant: "acme", Format: WrapFormatLegacy}
-	aad, _ := associatedData(legacy)
-	nonce := bytes.Repeat([]byte{7}, nonceSize)
-	wrapped := keyring.aeads["current"].Seal(bytes.Clone(nonce), nonce, fakeDataKey(), aad)
-	unwrapped, err := keyring.Unwrap(wrapped, "current", legacy)
-	if err != nil || !bytes.Equal(unwrapped, fakeDataKey()) {
-		t.Fatalf("legacy unwrap failed: %v", err)
+	for _, format := range []int{0, 1, 2, 4} {
+		wrapContext := currentContext()
+		wrapContext.Format = format
+		if _, _, err := keyring.Wrap(fakeTenantKey(), wrapContext); !errors.Is(err, ErrUnsupportedWrapFormat) {
+			t.Fatalf("format %d got %v, want ErrUnsupportedWrapFormat", format, err)
+		}
 	}
 }
 
 func TestUnwrapRejectsAlteredContext(t *testing.T) {
 	keyring, _ := NewKeyring([]MasterKey{fakeMasterKey("current", 1)})
-	wrapped, masterKeyID, _ := keyring.Wrap(fakeDataKey(), currentContext())
+	wrapped, masterKeyID, _ := keyring.Wrap(fakeTenantKey(), currentContext())
 
 	altered := map[string]func(*WrapContext){
 		"other tenant":     func(c *WrapContext) { c.Tenant = "globex" },
-		"other key id":     func(c *WrapContext) { c.KeyID = "dk_two" },
+		"other key id":     func(c *WrapContext) { c.KeyID = "ek_two" },
+		"other purpose":    func(c *WrapContext) { c.Purpose = "index" },
 		"other generation": func(c *WrapContext) { c.Generation = 4 },
 		"other created at": func(c *WrapContext) { c.CreatedAt = "2026-12-11T10:00:00.000000001Z" },
-		"legacy format":    func(c *WrapContext) { c.Format = WrapFormatLegacy },
 	}
 	for name, alter := range altered {
 		t.Run(name, func(t *testing.T) {
@@ -107,14 +97,14 @@ func TestUnwrapRejectsAlteredContext(t *testing.T) {
 
 func TestUnwrapWithWrongMasterKeyMaterialFailsWithoutLeakingKeys(t *testing.T) {
 	original, _ := NewKeyring([]MasterKey{fakeMasterKey("current", 1)})
-	wrapped, masterKeyID, _ := original.Wrap(fakeDataKey(), currentContext())
+	wrapped, masterKeyID, _ := original.Wrap(fakeTenantKey(), currentContext())
 
 	impostor, _ := NewKeyring([]MasterKey{fakeMasterKey("current", 9)})
 	_, err := impostor.Unwrap(wrapped, masterKeyID, currentContext())
 	if !errors.Is(err, ErrUnwrapFailed) {
 		t.Fatalf("got %v, want ErrUnwrapFailed", err)
 	}
-	if strings.Contains(err.Error(), string(fakeDataKey())) || strings.Contains(err.Error(), string(fakeMasterKey("", 9).Material)) {
+	if strings.Contains(err.Error(), string(fakeTenantKey())) || strings.Contains(err.Error(), string(fakeMasterKey("", 9).Material)) {
 		t.Fatal("error message contains key material")
 	}
 }

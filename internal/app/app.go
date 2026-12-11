@@ -73,6 +73,12 @@ type Instance struct {
 	warningsMutex sync.Mutex
 	warnings      map[string]string
 
+	anchors              *backup.AccessLogAnchors
+	anchorMutex          sync.Mutex
+	lastAnchoredEntryID  int64
+	lastAnchoredEntryMAC []byte
+	lastAnchorAt         time.Time
+
 	backgroundCancel context.CancelFunc
 	backgroundDone   sync.WaitGroup
 	closeOnce        sync.Once
@@ -135,6 +141,7 @@ func Start(ctx context.Context, options Options) (*Instance, error) {
 		now:          now,
 		startedAt:    startedAt,
 		warnings:     map[string]string{},
+		anchors:      backup.NewAccessLogAnchors(dependencies.Objects, dependencies.ObjectPrefix),
 	}
 	if err := instance.start(ctx, keyring, reportPhase); err != nil {
 		instance.releaseLease()
@@ -165,29 +172,29 @@ func (i *Instance) start(ctx context.Context, keyring *keywrap.Keyring, reportPh
 	}
 	i.Store = dataStore
 	limiter := creationLimiter{limiter: ratelimit.NewPerKeyLimiter(max(float64(i.cfg.RateLimitPerSecond)/creationRateDivisor, 0.1), creationBurst, 10000)}
-	i.Service = vault.NewService(dataStore, keyring, backup.NewDataKeyObjects(i.dependencies.Objects, i.dependencies.ObjectPrefix), limiter, i.logger)
+	i.Service = vault.NewService(dataStore, keyring, backup.NewTenantKeyObjects(i.dependencies.Objects, i.dependencies.ObjectPrefix), limiter, i.logger)
 
-	reportPhase("reconciling the database with the data key objects in the bucket")
-	result, err := i.Service.ReconcileDataKeysWithBackup(ctx)
+	reportPhase("reconciling the database with the tenant key objects in the bucket")
+	result, err := i.Service.ReconcileTenantKeysWithBackup(ctx)
 	if err != nil {
 		_ = dataStore.Close()
-		return fmt.Errorf("reconcile the database with the data key backup objects: %w", err)
+		return fmt.Errorf("reconcile the database with the tenant key backup objects: %w", err)
 	}
-	i.logger.Info("database reconciled with data key backup objects",
+	i.logger.Info("database reconciled with tenant key backup objects",
 		"matched_count", result.MatchedCount,
 		"imported_from_backup_count", result.ImportedFromBackupCount,
 		"backup_objects_written_count", result.BackupObjectsWrittenCount,
 		"uncommitted_orphan_count", len(result.UncommittedOrphanKeyIDs))
 
-	reportPhase("verifying the data keys")
-	i.keyHealth, err = i.Service.VerifyAllDataKeys(ctx)
+	reportPhase("verifying the tenant keys")
+	i.keyHealth, err = i.Service.VerifyAllTenantKeys(ctx)
 	if err != nil {
 		_ = dataStore.Close()
 		return err
 	}
 	if i.keyHealth.NeedingRewrapCount > 0 {
-		i.setWarning("rewrap", fmt.Sprintf("%d data keys are wrapped by an older master key or format; run rewrap-master-key", i.keyHealth.NeedingRewrapCount))
-		i.logger.Warn("data keys need rewrap", "count", i.keyHealth.NeedingRewrapCount)
+		i.setWarning("rewrap", fmt.Sprintf("%d tenant keys are wrapped by an older master key; run rewrap-master-key", i.keyHealth.NeedingRewrapCount))
+		i.logger.Warn("tenant keys need rewrap", "count", i.keyHealth.NeedingRewrapCount)
 	}
 
 	reportPhase("starting the database replication")
@@ -237,15 +244,16 @@ type replicationReport struct {
 }
 
 type readinessReport struct {
-	Status                 string            `json:"status"`
-	Reason                 string            `json:"reason,omitempty"`
-	InstanceLeaseHeld      bool              `json:"instance_lease_held"`
-	DataKeyCreation        string            `json:"data_key_creation"`
-	DatabaseReplication    replicationReport `json:"database_replication"`
-	DataKeysNeedingRewrap  int               `json:"data_keys_needing_rewrap"`
-	PendingCommitMarkers   int               `json:"pending_commit_markers"`
-	DataDirectoryFreeBytes uint64            `json:"data_directory_free_bytes"`
-	Warnings               []string          `json:"warnings"`
+	Status                  string            `json:"status"`
+	Reason                  string            `json:"reason,omitempty"`
+	InstanceLeaseHeld       bool              `json:"instance_lease_held"`
+	TenantKeyCreation       string            `json:"tenant_key_creation"`
+	DatabaseReplication     replicationReport `json:"database_replication"`
+	TenantKeysNeedingRewrap int               `json:"tenant_keys_needing_rewrap"`
+	PendingCommitMarkers    int               `json:"pending_commit_markers"`
+	LastAccessLogAnchorAt   string            `json:"last_access_log_anchor_at,omitempty"`
+	DataDirectoryFreeBytes  uint64            `json:"data_directory_free_bytes"`
+	Warnings                []string          `json:"warnings"`
 }
 
 func (i *Instance) replicationReport() replicationReport {
@@ -264,16 +272,19 @@ func (i *Instance) replicationReport() replicationReport {
 
 func (i *Instance) Readiness(ctx context.Context) (bool, any) {
 	report := readinessReport{
-		Status:                "ready",
-		InstanceLeaseHeld:     i.lease.Held(),
-		DataKeyCreation:       "available",
-		DatabaseReplication:   i.replicationReport(),
-		DataKeysNeedingRewrap: i.keyHealth.NeedingRewrapCount,
-		PendingCommitMarkers:  i.Service.PendingCommitMarkerCount(),
-		Warnings:              i.currentWarnings(),
+		Status:                  "ready",
+		InstanceLeaseHeld:       i.lease.Held(),
+		TenantKeyCreation:       "available",
+		DatabaseReplication:     i.replicationReport(),
+		TenantKeysNeedingRewrap: i.keyHealth.NeedingRewrapCount,
+		PendingCommitMarkers:    i.Service.PendingCommitMarkerCount(),
+		Warnings:                i.currentWarnings(),
 	}
 	if i.Service.CreationsPaused() {
-		report.DataKeyCreation = "paused"
+		report.TenantKeyCreation = "paused"
+	}
+	if lastAnchorAt := i.lastAccessLogAnchorAt(); !lastAnchorAt.IsZero() {
+		report.LastAccessLogAnchorAt = lastAnchorAt.UTC().Format(time.RFC3339)
 	}
 	if free, err := freeDiskBytes(i.cfg.DataDir); err == nil {
 		report.DataDirectoryFreeBytes = free
@@ -311,9 +322,9 @@ func (i *Instance) SyncDatabaseReplica(ctx context.Context) error {
 }
 
 func (i *Instance) handleLeaseExpired() {
-	i.logger.Error("the instance lease could not be renewed before it expired; pausing data key creation and the database replication until the bucket is reachable again")
+	i.logger.Error("the instance lease could not be renewed before it expired; pausing tenant key creation, access log anchors and the database replication until the bucket is reachable again")
 	i.Service.PauseCreations(true)
-	i.setWarning("lease", "the instance lease on the backup bucket could not be renewed; data key creation and database replication are paused")
+	i.setWarning("lease", "the instance lease on the backup bucket could not be renewed; tenant key creation, access log anchors and database replication are paused")
 	i.replicationMutex.Lock()
 	defer i.replicationMutex.Unlock()
 	if i.replication != nil {
@@ -337,7 +348,7 @@ func (i *Instance) handleLeaseRegained(ctx context.Context) {
 	}
 	i.Service.PauseCreations(false)
 	i.setWarning("lease", "")
-	i.logger.Info("instance lease renewed again; data key creation and database replication resumed")
+	i.logger.Info("instance lease renewed again; tenant key creation, access log anchors and database replication resumed")
 }
 
 func (i *Instance) RunBackgroundJobs(onFatal func(error)) {
@@ -356,6 +367,7 @@ func (i *Instance) RunBackgroundJobs(onFatal func(error)) {
 	i.every(ctx, time.Minute, i.retryCommitMarkers)
 	i.every(ctx, time.Hour, i.enforceAccessLogRetention)
 	i.every(ctx, time.Minute, i.checkReplicationHealth)
+	i.every(ctx, i.accessLogAnchorInterval(), i.anchorAccessLogInBackground)
 	if i.cfg.ClientPublicKeysFile != "" {
 		i.every(ctx, 15*time.Second, i.reloadClientPublicKeysFunc())
 	}
@@ -389,7 +401,7 @@ func (i *Instance) retryCommitMarkers(ctx context.Context) {
 		return
 	}
 	if err := i.Service.RetryCommitMarkers(ctx); err != nil {
-		i.logger.Warn("commit markers of data key backup objects are still pending", "error", err)
+		i.logger.Warn("commit markers of tenant key backup objects are still pending", "error", err)
 	}
 }
 
@@ -478,6 +490,11 @@ func (i *Instance) Close(ctx context.Context) error {
 			i.backgroundCancel()
 		}
 		i.backgroundDone.Wait()
+		anchorContext, cancelAnchor := context.WithTimeout(context.WithoutCancel(ctx), finalAnchorTimeout)
+		if err := i.AnchorAccessLog(anchorContext); err != nil {
+			i.logger.Warn("the final access log anchor could not be written", "error", err)
+		}
+		cancelAnchor()
 		storeErr := i.Store.Close()
 		var replicationErr error
 		i.replicationMutex.Lock()

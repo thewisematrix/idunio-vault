@@ -67,7 +67,7 @@ func TestLoadAppliesDefaultsAndParsesEntries(t *testing.T) {
 	if cfg.ListenAddr != DefaultListenAddr || cfg.DataDir != DefaultDataDir {
 		t.Fatalf("defaults not applied: listen %q data dir %q", cfg.ListenAddr, cfg.DataDir)
 	}
-	if cfg.BackupRequestTimeout != DefaultBackupRequestTimeout || cfg.RateLimitPerSecond != DefaultRateLimitPerSecond || cfg.AccessLogRetentionDays != DefaultAccessLogRetentionDays {
+	if cfg.BackupRequestTimeout != DefaultBackupRequestTimeout || cfg.RateLimitPerSecond != DefaultRateLimitPerSecond || cfg.AccessLogRetentionDays != DefaultAccessLogRetentionDays || cfg.AccessLogAnchorInterval != 5*time.Minute {
 		t.Fatalf("limit defaults not applied: %+v", cfg)
 	}
 	if cfg.AllowPlaintextHTTP || !cfg.TLSEnabled() {
@@ -148,13 +148,14 @@ func TestLoadParsesLimits(t *testing.T) {
 	values[EnvBackupRequestTimeout] = "3s"
 	values[EnvRateLimitPerSecond] = "7"
 	values[EnvAccessLogRetentionDays] = "30"
+	values[EnvAccessLogAnchorInterval] = "90s"
 	values[EnvAllowPlaintextHTTP] = "true"
 	values[EnvBackupEndpoint] = "http://object-store.internal:9000"
 	cfg, err := Load(environment(values), noFiles)
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if cfg.BackupRequestTimeout != 3*time.Second || cfg.RateLimitPerSecond != 7 || cfg.AccessLogRetentionDays != 30 || !cfg.AllowPlaintextHTTP {
+	if cfg.BackupRequestTimeout != 3*time.Second || cfg.RateLimitPerSecond != 7 || cfg.AccessLogRetentionDays != 30 || cfg.AccessLogAnchorInterval != 90*time.Second || !cfg.AllowPlaintextHTTP {
 		t.Fatalf("limits parsed wrong: %+v", cfg)
 	}
 }
@@ -309,6 +310,14 @@ func TestLoadRejectsInvalidValuesWithoutEchoingSecrets(t *testing.T) {
 		"rate limit zero": {
 			values:         map[string]string{EnvRateLimitPerSecond: "0"},
 			expectedReason: "VAULT_RATE_LIMIT_PER_SECOND must be a whole number",
+		},
+		"anchor interval too short": {
+			values:         map[string]string{EnvAccessLogAnchorInterval: "1s"},
+			expectedReason: "VAULT_ACCESS_LOG_ANCHOR_INTERVAL must be at least 10s",
+		},
+		"anchor interval too long": {
+			values:         map[string]string{EnvAccessLogAnchorInterval: "48h"},
+			expectedReason: "VAULT_ACCESS_LOG_ANCHOR_INTERVAL must be a duration",
 		},
 		"retention negative": {
 			values:         map[string]string{EnvAccessLogRetentionDays: "-1"},

@@ -32,6 +32,7 @@ const (
 	EnvBackupRequestTimeout      = "VAULT_BACKUP_REQUEST_TIMEOUT"
 	EnvRateLimitPerSecond        = "VAULT_RATE_LIMIT_PER_SECOND"
 	EnvAccessLogRetentionDays    = "VAULT_ACCESS_LOG_RETENTION_DAYS"
+	EnvAccessLogAnchorInterval   = "VAULT_ACCESS_LOG_ANCHOR_INTERVAL"
 
 	DefaultListenAddr             = ":8080"
 	DefaultDataDir                = "/data"
@@ -41,6 +42,10 @@ const (
 	MaxRateLimitPerSecond         = 100000
 	DefaultAccessLogRetentionDays = 400
 	MaxAccessLogRetentionDays     = 36500
+
+	DefaultAccessLogAnchorInterval = 5 * time.Minute
+	MinAccessLogAnchorInterval     = 10 * time.Second
+	MaxAccessLogAnchorInterval     = 24 * time.Hour
 
 	BackupSchemeS3  = "s3"
 	BackupSchemeGCS = "gs"
@@ -82,6 +87,7 @@ type Config struct {
 	BackupRequestTimeout      time.Duration
 	RateLimitPerSecond        int
 	AccessLogRetentionDays    int
+	AccessLogAnchorInterval   time.Duration
 }
 
 func (c Config) TLSEnabled() bool {
@@ -151,6 +157,11 @@ func Load(getenv func(string) string, readFile func(string) ([]byte, error)) (Co
 	}
 	if cfg.AccessLogRetentionDays, err = parsePositiveInteger(getenv(EnvAccessLogRetentionDays), EnvAccessLogRetentionDays, DefaultAccessLogRetentionDays, MaxAccessLogRetentionDays); err != nil {
 		problems = append(problems, err)
+	}
+	if cfg.AccessLogAnchorInterval, err = parseDuration(getenv(EnvAccessLogAnchorInterval), EnvAccessLogAnchorInterval, DefaultAccessLogAnchorInterval, MaxAccessLogAnchorInterval); err != nil {
+		problems = append(problems, err)
+	} else if cfg.AccessLogAnchorInterval < MinAccessLogAnchorInterval {
+		problems = append(problems, fmt.Errorf("%s must be at least %s", EnvAccessLogAnchorInterval, MinAccessLogAnchorInterval))
 	}
 
 	if len(problems) > 0 {

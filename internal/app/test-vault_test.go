@@ -3,6 +3,7 @@ package app_test
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -106,6 +107,7 @@ type testVault struct {
 	clientOrder        []string
 	rateLimitPerSecond int
 	retentionDays      int
+	anchorInterval     time.Duration
 	clientKeysFile     string
 	readFile           func(string) ([]byte, error)
 	leaseOptions       backup.LeaseOptions
@@ -139,8 +141,9 @@ func newTestVault(t *testing.T) *testVault {
 		leaseOptions:       backup.LeaseOptions{TTL: 3 * time.Second, RenewInterval: 100 * time.Millisecond, RetryInterval: 50 * time.Millisecond},
 		fatalErrors:        make(chan error, 1),
 	}
-	tv.addClient("app", "*:write")
-	tv.addClient("other", "*:write")
+	tv.addClient("admin", "*:write")
+	tv.addClient("app", "*")
+	tv.addClient("other", "*")
 	t.Cleanup(func() {
 		tv.stop()
 		tv.assertNoSecretsInLogs()
@@ -180,31 +183,32 @@ func (tv *testVault) config() config.Config {
 		tv.t.Fatalf("ParseClientPublicKeys: %v", err)
 	}
 	return config.Config{
-		MasterKeys:             tv.masterKeys,
-		ClientKeys:             clientKeys,
-		ClientPublicKeysFile:   tv.clientKeysFile,
-		AllowPlaintextHTTP:     true,
-		ListenAddr:             "127.0.0.1:0",
-		DataDir:                tv.dataDir,
-		Backup:                 config.BackupLocation{Scheme: config.BackupSchemeS3, Bucket: "test-bucket", Prefix: tv.objectPrefix},
-		BackupRequestTimeout:   tv.requestTimeout,
-		RateLimitPerSecond:     tv.rateLimitPerSecond,
-		AccessLogRetentionDays: tv.retentionDays,
+		MasterKeys:              tv.masterKeys,
+		ClientKeys:              clientKeys,
+		ClientPublicKeysFile:    tv.clientKeysFile,
+		AllowPlaintextHTTP:      true,
+		ListenAddr:              "127.0.0.1:0",
+		DataDir:                 tv.dataDir,
+		Backup:                  config.BackupLocation{Scheme: config.BackupSchemeS3, Bucket: "test-bucket", Prefix: tv.objectPrefix},
+		BackupRequestTimeout:    tv.requestTimeout,
+		RateLimitPerSecond:      tv.rateLimitPerSecond,
+		AccessLogRetentionDays:  tv.retentionDays,
+		AccessLogAnchorInterval: tv.anchorInterval,
+	}
+}
+
+func (tv *testVault) dependencies() app.Dependencies {
+	return app.Dependencies{
+		Objects:               objectstore.WithRequestTimeout(tv.faults, tv.requestTimeout),
+		ObjectPrefix:          tv.objectPrefix,
+		DatabaseReplicaClient: file.NewReplicaClient(tv.replicaDir),
+		LeaseOptions:          tv.leaseOptions,
+		ReadFile:              tv.readFile,
 	}
 }
 
 func (tv *testVault) options() app.Options {
-	return app.Options{
-		Config: tv.config(),
-		Dependencies: app.Dependencies{
-			Objects:               objectstore.WithRequestTimeout(tv.faults, tv.requestTimeout),
-			ObjectPrefix:          tv.objectPrefix,
-			DatabaseReplicaClient: file.NewReplicaClient(tv.replicaDir),
-			LeaseOptions:          tv.leaseOptions,
-			ReadFile:              tv.readFile,
-		},
-		Logger: tv.logger,
-	}
+	return app.Options{Config: tv.config(), Dependencies: tv.dependencies(), Logger: tv.logger}
 }
 
 func (tv *testVault) tryStart() error {
@@ -218,19 +222,19 @@ func (tv *testVault) tryStart() error {
 	return nil
 }
 
+func (tv *testVault) start() {
+	tv.t.Helper()
+	if err := tv.tryStart(); err != nil {
+		tv.t.Fatalf("start vault: %v", err)
+	}
+}
+
 func (tv *testVault) signingTime() time.Time {
 	now := time.Now()
 	if now.Truncate(time.Second).Before(tv.startedAt) {
 		return tv.startedAt.Truncate(time.Second).Add(time.Second)
 	}
 	return now
-}
-
-func (tv *testVault) start() {
-	tv.t.Helper()
-	if err := tv.tryStart(); err != nil {
-		tv.t.Fatalf("start vault: %v", err)
-	}
 }
 
 func (tv *testVault) runBackgroundJobs() {
@@ -266,8 +270,7 @@ func (tv *testVault) stopAndLoseDataDirectory() {
 	}
 }
 
-func (tv *testVault) assertNoSecretsInLogs() {
-	logs := tv.logs.String()
+func (tv *testVault) secretValues() []string {
 	secrets := []string{
 		base64.StdEncoding.EncodeToString(fakeMasterKeyA.Material),
 		base64.StdEncoding.EncodeToString(fakeMasterKeyB.Material),
@@ -276,29 +279,65 @@ func (tv *testVault) assertNoSecretsInLogs() {
 		string(fakeMasterKeyB.Material),
 	}
 	tv.revealedMu.Lock()
-	secrets = append(secrets, tv.revealedKeys...)
-	tv.revealedMu.Unlock()
-	for _, secret := range secrets {
+	defer tv.revealedMu.Unlock()
+	return append(secrets, tv.revealedKeys...)
+}
+
+func (tv *testVault) assertNoSecretsInLogs() {
+	logs := tv.logs.String()
+	for _, secret := range tv.secretValues() {
 		if secret != "" && strings.Contains(logs, secret) {
 			tv.t.Errorf("logs contain a secret value")
 		}
 	}
 }
 
-type apiDataKey struct {
-	KeyID         string `json:"key_id"`
-	Tenant        string `json:"tenant"`
-	Generation    int64  `json:"generation"`
-	SealedDataKey string `json:"sealed_data_key"`
-	Sealing       string `json:"sealing"`
-	Algorithm     string `json:"algorithm"`
-	IsActive      bool   `json:"is_active"`
-	CreatedAt     string `json:"created_at"`
-	material      []byte
+func (tv *testVault) assertNoSecretsIn(what string, content []byte) {
+	tv.t.Helper()
+	for _, secret := range tv.secretValues() {
+		if secret != "" && bytes.Contains(content, []byte(secret)) {
+			tv.t.Fatalf("%s contains a secret value", what)
+		}
+	}
 }
 
-func (k apiDataKey) materialBase64() string {
+type apiTenantKey struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Purpose    string `json:"purpose"`
+	Generation int64  `json:"generation"`
+	SealedKey  string `json:"sealed_key"`
+	Sealing    string `json:"sealing"`
+	Algorithm  string `json:"algorithm"`
+	IsActive   bool   `json:"is_active"`
+	CreatedAt  string `json:"created_at"`
+	material   []byte
+}
+
+func (k apiTenantKey) materialBase64() string {
 	return base64.StdEncoding.EncodeToString(k.material)
+}
+
+type apiKeyMetadata struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Purpose    string `json:"purpose"`
+	Generation int64  `json:"generation"`
+	Algorithm  string `json:"algorithm"`
+	IsActive   bool   `json:"is_active"`
+	CreatedAt  string `json:"created_at"`
+	PublicKey  string `json:"public_key"`
+	WasCreated bool   `json:"was_created"`
+}
+
+type apiQuarantinePublicKey struct {
+	KeyID      string `json:"key_id"`
+	Tenant     string `json:"tenant"`
+	Generation int64  `json:"generation"`
+	PublicKey  string `json:"public_key"`
+	KEM        string `json:"kem"`
+	Sealing    string `json:"sealing"`
+	CreatedAt  string `json:"created_at"`
 }
 
 type apiError struct {
@@ -403,53 +442,56 @@ func (tv *testVault) remember(material []byte) {
 	tv.revealedKeys = append(tv.revealedKeys, base64.StdEncoding.EncodeToString(material), base64.RawURLEncoding.EncodeToString(material), string(material))
 }
 
-func (tv *testVault) open(clientID, nonce string, dataKey apiDataKey) ([]byte, error) {
-	return clientauth.OpenSealedDataKey(tv.clients[clientID].private.SealingKey, clientauth.SealBinding{
+func (tv *testVault) open(clientID, nonce string, tenantKey apiTenantKey) ([]byte, error) {
+	return clientauth.OpenSealedTenantKey(tv.clients[clientID].private.SealingKey, clientauth.TenantKeySealBinding{
 		ClientKeyID:  clientID,
 		RequestNonce: nonce,
-		Tenant:       dataKey.Tenant,
-		KeyID:        dataKey.KeyID,
-		Generation:   dataKey.Generation,
-		CreatedAt:    dataKey.CreatedAt,
-	}, dataKey.SealedDataKey)
+		Tenant:       tenantKey.Tenant,
+		Purpose:      tenantKey.Purpose,
+		KeyID:        tenantKey.KeyID,
+		Generation:   tenantKey.Generation,
+		CreatedAt:    tenantKey.CreatedAt,
+	}, tenantKey.SealedKey)
 }
 
-func (tv *testVault) openAll(response apiResponse, dataKeys ...apiDataKey) []apiDataKey {
+func (tv *testVault) openAll(response apiResponse, tenantKeys ...apiTenantKey) []apiTenantKey {
 	tv.t.Helper()
-	opened := make([]apiDataKey, len(dataKeys))
-	for index, dataKey := range dataKeys {
-		material, err := tv.open(response.clientID, response.nonce, dataKey)
-		if err != nil || len(material) != vault.DataKeySize {
-			tv.t.Fatalf("sealed data key %q did not open with the caller's private key: %v", dataKey.KeyID, err)
+	opened := make([]apiTenantKey, len(tenantKeys))
+	for index, tenantKey := range tenantKeys {
+		material, err := tv.open(response.clientID, response.nonce, tenantKey)
+		if err != nil || len(material) != vault.TenantKeySize {
+			tv.t.Fatalf("sealed key %q did not open with the caller's private key: %v", tenantKey.KeyID, err)
 		}
-		if dataKey.Sealing != clientauth.SealingAlgorithm || dataKey.Algorithm != vault.DataKeyAlgorithm {
-			tv.t.Fatalf("unexpected sealing or algorithm: %q %q", dataKey.Sealing, dataKey.Algorithm)
+		if tenantKey.Sealing != clientauth.SealingAlgorithm || tenantKey.Algorithm != vault.KeyAlgorithm(tenantKey.Purpose) {
+			tv.t.Fatalf("unexpected sealing or algorithm: %q %q", tenantKey.Sealing, tenantKey.Algorithm)
 		}
 		if strings.Contains(string(response.body), base64.StdEncoding.EncodeToString(material)) || strings.Contains(string(response.body), base64.RawURLEncoding.EncodeToString(material)) {
-			tv.t.Fatal("response body contains the data key in plaintext")
+			tv.t.Fatal("response body contains the tenant key in plaintext")
 		}
 		tv.remember(material)
-		dataKey.material = material
-		opened[index] = dataKey
+		tenantKey.material = material
+		opened[index] = tenantKey
 	}
 	return opened
 }
 
-func (tv *testVault) decodeDataKey(response apiResponse, expectedStatus int) apiDataKey {
+func (tv *testVault) expectStatus(response apiResponse, expectedStatus int) {
 	tv.t.Helper()
 	if response.status != expectedStatus {
 		tv.t.Fatalf("status %d, want %d: %s", response.status, expectedStatus, response.body)
 	}
+}
+
+func (tv *testVault) decodeTenantKey(response apiResponse) apiTenantKey {
+	tv.t.Helper()
+	tv.expectStatus(response, http.StatusOK)
 	var decoded struct {
-		DataKey apiDataKey `json:"data_key"`
+		Key apiTenantKey `json:"key"`
 	}
 	if err := json.Unmarshal(response.body, &decoded); err != nil {
-		tv.t.Fatalf("decode data key response: %v", err)
+		tv.t.Fatalf("decode tenant key response: %v", err)
 	}
-	if strings.Contains(string(response.body), "data_key_base64") {
-		tv.t.Fatal("response still carries a plaintext key field")
-	}
-	return tv.openAll(response, decoded.DataKey)[0]
+	return tv.openAll(response, decoded.Key)[0]
 }
 
 func (tv *testVault) expectError(response apiResponse, expectedStatus int, expectedCode string) {
@@ -467,21 +509,134 @@ func (tv *testVault) expectError(response apiResponse, expectedStatus int, expec
 	if response.requestID == "" {
 		tv.t.Fatal("response has no X-Request-Id")
 	}
+	tv.assertNoSecretsIn("an error response", response.body)
 }
 
-func (tv *testVault) getOrCreateActive(tenant string, expectedStatus int) apiDataKey {
+func (tv *testVault) provision(tenant string) map[string]apiKeyMetadata {
 	tv.t.Helper()
-	return tv.decodeDataKey(tv.call("app", http.MethodPost, "/v1/tenants/"+tenant+"/data-keys/get-or-create-active", nil), expectedStatus)
+	response := tv.call("admin", http.MethodPost, "/v1/tenants/"+tenant+"/provision-keys", nil)
+	if response.status != http.StatusCreated && response.status != http.StatusOK {
+		tv.t.Fatalf("provision %s: %d %s", tenant, response.status, response.body)
+	}
+	var decoded struct {
+		Tenant string           `json:"tenant"`
+		Keys   []apiKeyMetadata `json:"keys"`
+	}
+	if err := json.Unmarshal(response.body, &decoded); err != nil {
+		tv.t.Fatalf("decode provision response: %v", err)
+	}
+	byPurpose := map[string]apiKeyMetadata{}
+	for _, key := range decoded.Keys {
+		byPurpose[key.Purpose] = key
+	}
+	return byPurpose
 }
 
-func (tv *testVault) createDataKey(tenant string) apiDataKey {
+func (tv *testVault) getActive(clientID, tenant, purpose string) apiTenantKey {
 	tv.t.Helper()
-	return tv.decodeDataKey(tv.call("app", http.MethodPost, "/v1/tenants/"+tenant+"/data-keys", nil), http.StatusCreated)
+	return tv.decodeTenantKey(tv.call(clientID, http.MethodGet, "/v1/tenants/"+tenant+"/keys/"+purpose+"/active", nil))
 }
 
-func (tv *testVault) getDataKey(tenant, keyID string) apiDataKey {
+func (tv *testVault) getKey(clientID, tenant, purpose, keyID string) apiTenantKey {
 	tv.t.Helper()
-	return tv.decodeDataKey(tv.call("app", http.MethodGet, "/v1/tenants/"+tenant+"/data-keys/"+keyID, nil), http.StatusOK)
+	return tv.decodeTenantKey(tv.call(clientID, http.MethodGet, "/v1/tenants/"+tenant+"/keys/"+purpose+"/"+keyID, nil))
+}
+
+func (tv *testVault) createNextGeneration(tenant, purpose string) apiKeyMetadata {
+	tv.t.Helper()
+	response := tv.call("admin", http.MethodPost, "/v1/tenants/"+tenant+"/keys/"+purpose+"/create-next-generation", nil)
+	tv.expectStatus(response, http.StatusCreated)
+	var decoded struct {
+		Key apiKeyMetadata `json:"key"`
+	}
+	if err := json.Unmarshal(response.body, &decoded); err != nil {
+		tv.t.Fatalf("decode created key: %v", err)
+	}
+	return decoded.Key
+}
+
+func (tv *testVault) quarantinePublicKey(clientID, tenant string) apiQuarantinePublicKey {
+	tv.t.Helper()
+	response := tv.call(clientID, http.MethodGet, "/v1/tenants/"+tenant+"/quarantine-public-key", nil)
+	tv.expectStatus(response, http.StatusOK)
+	var decoded struct {
+		QuarantinePublicKey apiQuarantinePublicKey `json:"quarantine_public_key"`
+	}
+	if err := json.Unmarshal(response.body, &decoded); err != nil {
+		tv.t.Fatalf("decode quarantine public key: %v", err)
+	}
+	return decoded.QuarantinePublicKey
+}
+
+type sealedBatch struct {
+	BatchID         string `json:"batch_id"`
+	QuarantineKeyID string `json:"quarantine_key_id"`
+	SealedBatchKey  string `json:"sealed_batch_key"`
+	batchKey        []byte
+}
+
+func (tv *testVault) sealBatch(publicKey apiQuarantinePublicKey, tenant, batchID string) sealedBatch {
+	tv.t.Helper()
+	recipient, err := clientauth.ParseX25519PublicKey(publicKey.PublicKey)
+	if err != nil {
+		tv.t.Fatalf("ParseX25519PublicKey: %v", err)
+	}
+	batchKey := make([]byte, vault.BatchKeySize)
+	_, _ = rand.Read(batchKey)
+	tv.remember(batchKey)
+	sealed, err := clientauth.SealQuarantineBatchKey(recipient, clientauth.QuarantineBatchKeyBinding{Tenant: tenant, QuarantineKeyID: publicKey.KeyID, BatchID: batchID}, batchKey)
+	if err != nil {
+		tv.t.Fatalf("SealQuarantineBatchKey: %v", err)
+	}
+	return sealedBatch{BatchID: batchID, QuarantineKeyID: publicKey.KeyID, SealedBatchKey: sealed, batchKey: batchKey}
+}
+
+type unsealOutcome struct {
+	opened map[string][]byte
+	failed map[string]string
+}
+
+func (tv *testVault) unseal(clientID, tenant string, batches ...sealedBatch) (apiResponse, unsealOutcome) {
+	tv.t.Helper()
+	response := tv.call(clientID, http.MethodPost, "/v1/tenants/"+tenant+"/quarantine-keys/unseal", map[string]any{"sealed_batch_keys": batches})
+	outcome := unsealOutcome{opened: map[string][]byte{}, failed: map[string]string{}}
+	if response.status != http.StatusOK {
+		return response, outcome
+	}
+	var decoded struct {
+		Tenant    string `json:"tenant"`
+		BatchKeys []struct {
+			BatchID                 string `json:"batch_id"`
+			QuarantineKeyID         string `json:"quarantine_key_id"`
+			SealedBatchKeyForClient string `json:"sealed_batch_key_for_client"`
+			Sealing                 string `json:"sealing"`
+		} `json:"batch_keys"`
+		FailedBatchKeys []struct {
+			BatchID string `json:"batch_id"`
+			Reason  string `json:"reason"`
+		} `json:"failed_batch_keys"`
+	}
+	if err := json.Unmarshal(response.body, &decoded); err != nil {
+		tv.t.Fatalf("decode unseal response: %v", err)
+	}
+	tv.assertNoSecretsIn("an unseal response", response.body)
+	for _, batchKey := range decoded.BatchKeys {
+		material, err := clientauth.OpenUnsealedBatchKey(tv.clients[clientID].private.SealingKey, clientauth.UnsealedBatchKeyBinding{
+			ClientKeyID:     clientID,
+			RequestNonce:    response.nonce,
+			Tenant:          tenant,
+			QuarantineKeyID: batchKey.QuarantineKeyID,
+			BatchID:         batchKey.BatchID,
+		}, batchKey.SealedBatchKeyForClient)
+		if err != nil || batchKey.Sealing != clientauth.SealingAlgorithm {
+			tv.t.Fatalf("the caller could not open the batch key of %q: %v", batchKey.BatchID, err)
+		}
+		outcome.opened[batchKey.BatchID] = material
+	}
+	for _, failed := range decoded.FailedBatchKeys {
+		outcome.failed[failed.BatchID] = failed.Reason
+	}
+	return response, outcome
 }
 
 func (tv *testVault) accessLog() []store.AccessLogRecord {
@@ -493,13 +648,21 @@ func (tv *testVault) accessLog() []store.AccessLogRecord {
 	return records
 }
 
-func (tv *testVault) backedUpKeys() map[string]backup.BackedUpDataKey {
+func (tv *testVault) accessLogOutcomes() map[string]bool {
+	outcomes := map[string]bool{}
+	for _, record := range tv.accessLog() {
+		outcomes[record.Entry.Action+":"+record.Entry.Outcome] = true
+	}
+	return outcomes
+}
+
+func (tv *testVault) backedUpKeys() map[string]backup.BackedUpTenantKey {
 	tv.t.Helper()
-	listed, err := backup.NewDataKeyObjects(tv.memory, tv.objectPrefix).List(context.Background())
+	listed, err := backup.NewTenantKeyObjects(tv.memory, tv.objectPrefix).List(context.Background())
 	if err != nil {
 		tv.t.Fatalf("list backup objects: %v", err)
 	}
-	byID := map[string]backup.BackedUpDataKey{}
+	byID := map[string]backup.BackedUpTenantKey{}
 	for _, backedUp := range listed {
 		byID[backedUp.Record.KeyID] = backedUp
 	}
