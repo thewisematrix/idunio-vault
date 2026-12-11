@@ -1,0 +1,9 @@
+/data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.terraform/
+*.tfstate
+*.tfstate.*
+.tarefa
