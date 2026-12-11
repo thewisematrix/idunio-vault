@@ -158,6 +158,26 @@ func TestAdminProvisionsTenantsAndRotatesKeys(t *testing.T) {
 	if code != 0 || !strings.Contains(output, "key_id "+quarantineKeyID) || !strings.Contains(output, "public_key "+quarantinePublicKey) {
 		t.Fatalf("get-quarantine-public-key: %d %s", code, output)
 	}
+
+	code, output, errorOutput = fixture.run("operator", "status")
+	if code != 0 || errorOutput != "" {
+		t.Fatalf("status: %d %q %q", code, output, errorOutput)
+	}
+	for _, line := range []string{"status", "ready", "instance lease held", "tenant key creation", "available", "database replication running", "tenant keys needing rewrap", "pending commit markers", "data directory free bytes", "warnings"} {
+		if !strings.Contains(output, line) {
+			t.Fatalf("status output misses %q: %s", line, output)
+		}
+	}
+
+	code, output, _ = fixture.run("operator", "status", "--json")
+	var status struct {
+		Status            string `json:"status"`
+		InstanceLeaseHeld bool   `json:"instance_lease_held"`
+		TenantKeyCreation string `json:"tenant_key_creation"`
+	}
+	if code != 0 || json.Unmarshal([]byte(output), &status) != nil || status.Status != "ready" || !status.InstanceLeaseHeld || status.TenantKeyCreation != "available" {
+		t.Fatalf("status --json: %d %s", code, output)
+	}
 }
 
 func TestAdminRefusesReadOnlyKeysAndUnsafeSettings(t *testing.T) {
@@ -165,6 +185,13 @@ func TestAdminRefusesReadOnlyKeysAndUnsafeSettings(t *testing.T) {
 	code, _, errorOutput := fixture.run("reader", "provision-tenant", "acme")
 	if code != 1 || !strings.Contains(errorOutput, "client_key_is_read_only") || !strings.Contains(errorOutput, "request id") {
 		t.Fatalf("a read-only key provisioned a tenant: %d %q", code, errorOutput)
+	}
+	code, _, errorOutput = fixture.run("reader", "status")
+	if code != 1 || !strings.Contains(errorOutput, "client_key_is_read_only") {
+		t.Fatalf("a read-only key read the vault status: %d %q", code, errorOutput)
+	}
+	if code, _, _ := fixture.run("operator", "status", "extra"); code != 2 {
+		t.Fatalf("status accepted an extra argument: %d", code)
 	}
 	code, _, errorOutput = fixture.run("operator", "create-next-generation", "acme", "signing")
 	if code != 1 || !strings.Contains(errorOutput, "invalid_key_purpose") {

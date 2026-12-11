@@ -43,6 +43,7 @@ Usage:
   idunio-vault admin create-next-generation <tenant> <purpose>   Create the next generation of index, encryption or quarantine and make it active.
   idunio-vault admin list-keys <tenant>                          List the keys of a tenant: id, purpose, generation, active flag, creation time. Never key material.
   idunio-vault admin get-quarantine-public-key <tenant>          Print the active quarantine public key of a tenant.
+  idunio-vault admin status                                      Show the detailed status of the vault: lease, key creation, replication, rewrap, disk and warnings.
 
 Options (each also read from the environment variable in brackets):
   --vault-url <url>                 Base URL of the vault, https://... [VAULT_ADMIN_URL]
@@ -90,6 +91,7 @@ var commands = []command{
 	{name: "create-next-generation", arguments: []string{"tenant", "purpose"}, run: createNextGeneration},
 	{name: "list-keys", arguments: []string{"tenant"}, run: listKeys},
 	{name: "get-quarantine-public-key", arguments: []string{"tenant"}, run: getQuarantinePublicKey},
+	{name: "status", arguments: nil, run: showStatus},
 }
 
 func Run(ctx context.Context, arguments []string, environment Environment) int {
@@ -501,5 +503,73 @@ func getQuarantinePublicKey(ctx context.Context, c *client, arguments []string, 
 	}
 	key := decoded.QuarantinePublicKey
 	fmt.Fprintf(output, "tenant %s\nkey_id %s\ngeneration %d\ncreated_at %s\nkem %s\nsealing %s\npublic_key %s\n", key.Tenant, key.KeyID, key.Generation, key.CreatedAt, key.KEM, key.Sealing, key.PublicKey)
+	return nil
+}
+
+type vaultStatus struct {
+	Status              string `json:"status"`
+	Reason              string `json:"reason"`
+	InstanceLeaseHeld   bool   `json:"instance_lease_held"`
+	TenantKeyCreation   string `json:"tenant_key_creation"`
+	DatabaseReplication struct {
+		Running                 bool    `json:"running"`
+		Healthy                 bool    `json:"healthy"`
+		LastSuccessfulSyncAt    string  `json:"last_successful_sync_at"`
+		SecondsSinceLastSuccess float64 `json:"seconds_since_last_success"`
+	} `json:"database_replication"`
+	TenantKeysNeedingRewrap int      `json:"tenant_keys_needing_rewrap"`
+	PendingCommitMarkers    int      `json:"pending_commit_markers"`
+	LastAccessLogAnchorAt   string   `json:"last_access_log_anchor_at"`
+	DataDirectoryFreeBytes  uint64   `json:"data_directory_free_bytes"`
+	Warnings                []string `json:"warnings"`
+}
+
+func orNever(value string) string {
+	if value == "" {
+		return "never"
+	}
+	return value
+}
+
+func showStatus(ctx context.Context, c *client, _ []string, output io.Writer, asJSON bool) error {
+	_, body, err := c.send(ctx, http.MethodGet, "/v1/status", nil)
+	if err != nil {
+		return err
+	}
+	if asJSON {
+		return printJSON(output, body)
+	}
+	var decoded vaultStatus
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		return fmt.Errorf("the vault answered with an unexpected body: %w", err)
+	}
+	status := decoded.Status
+	if decoded.Reason != "" {
+		status += " (" + decoded.Reason + ")"
+	}
+	replication := decoded.DatabaseReplication
+	table := tabwriter.NewWriter(output, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(table, "status\t%s\n", status)
+	fmt.Fprintf(table, "instance lease held\t%s\n", yesNo(decoded.InstanceLeaseHeld))
+	fmt.Fprintf(table, "tenant key creation\t%s\n", decoded.TenantKeyCreation)
+	fmt.Fprintf(table, "database replication running\t%s\n", yesNo(replication.Running))
+	fmt.Fprintf(table, "database replication healthy\t%s\n", yesNo(replication.Healthy))
+	fmt.Fprintf(table, "last successful sync at\t%s\n", orNever(replication.LastSuccessfulSyncAt))
+	fmt.Fprintf(table, "seconds since last successful sync\t%.0f\n", replication.SecondsSinceLastSuccess)
+	fmt.Fprintf(table, "tenant keys needing rewrap\t%d\n", decoded.TenantKeysNeedingRewrap)
+	fmt.Fprintf(table, "pending commit markers\t%d\n", decoded.PendingCommitMarkers)
+	fmt.Fprintf(table, "last access log anchor at\t%s\n", orNever(decoded.LastAccessLogAnchorAt))
+	fmt.Fprintf(table, "data directory free bytes\t%d\n", decoded.DataDirectoryFreeBytes)
+	if err := table.Flush(); err != nil {
+		return err
+	}
+	if len(decoded.Warnings) == 0 {
+		fmt.Fprintln(output, "warnings: none")
+		return nil
+	}
+	fmt.Fprintln(output, "warnings:")
+	for _, warning := range decoded.Warnings {
+		fmt.Fprintf(output, "  - %s\n", warning)
+	}
 	return nil
 }

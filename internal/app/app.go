@@ -295,9 +295,16 @@ func (i *Instance) Readiness(ctx context.Context) (bool, any) {
 	if !report.DatabaseReplication.Healthy {
 		report.Warnings = append(report.Warnings, "the database replication to the bucket is not succeeding")
 	}
-	if err := i.Store.Ping(ctx); err != nil {
-		report.Status = "not_ready"
+	switch {
+	case i.Store.Ping(ctx) != nil:
 		report.Reason = "the database is not reachable"
+	case !report.InstanceLeaseHeld:
+		report.Reason = "this instance does not hold the instance lease on the backup bucket"
+	case !report.DatabaseReplication.Healthy:
+		report.Reason = "the database replication to the bucket is not healthy"
+	}
+	if report.Reason != "" {
+		report.Status = "not_ready"
 		return false, report
 	}
 	return true, report
