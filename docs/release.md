@@ -1,10 +1,11 @@
 # Releases
 
-Every version is one tag. Pushing `vX.Y.Z` to `master` runs
+Every version is one merge. Every push to `master` runs
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which runs
-the checks, publishes the image and the binaries, signs them and creates the
-GitHub Release. Nothing is published by hand and no secret is configured: the
-workflows use only the `GITHUB_TOKEN` of the repository.
+the checks, picks the next number from the commit prefixes, tags it, publishes
+the image and the binaries, signs them and creates the GitHub Release. Nothing
+is tagged or published by hand and no secret is configured: the workflows use
+only the `GITHUB_TOKEN` of the repository.
 
 ## One-time setup
 
@@ -26,8 +27,9 @@ Do these two steps once, before the first release.
 
 ## What runs on every pull request
 
-[`checks.yml`](../.github/workflows/checks.yml) runs on pull requests and on
-every push to `master`, in five parallel jobs:
+[`checks.yml`](../.github/workflows/checks.yml) runs on every pull request,
+and again on every push to `master` as the first step of the release, in five
+parallel jobs:
 
 | Job | What it checks |
 |---|---|
@@ -35,29 +37,50 @@ every push to `master`, in five parallel jobs:
 | govulncheck | Known vulnerabilities in the Go modules and the standard library |
 | Terraform | `terraform fmt -check -recursive`, then `terraform init -backend=false` and `terraform validate` in `deploy/terraform/aws` and `deploy/terraform/gcp` |
 | VM scripts | `deploy/terraform/aws/scripts/smoke-test-vm-scripts.sh` and `deploy/terraform/gcp/scripts/smoke-test-vm-scripts.sh` |
-| Docker | `docker build` with Buildx, without pushing: `linux/amd64` on pull requests, `linux/amd64` and `linux/arm64` on `master` |
+| Docker | `docker build` with Buildx for `linux/amd64` and `linux/arm64`, without pushing |
 
 A new push to the same pull request cancels the run that was still going.
 
 ## Release a version
 
-1. Merge what you want to release into `master`.
-2. Tag the commit and push only the tag:
+There is no tag to push. A version comes out of the merge: every push to
+`master` runs [`release.yml`](../.github/workflows/release.yml), which runs the
+checks, reads the commits since the last release and decides the next number
+from their [Conventional Commits](https://www.conventionalcommits.org/) prefix.
 
-   ```sh
-   git tag -a v1.2.3 -m "v1.2.3" <commit>
-   git push origin v1.2.3
-   ```
+What counts is the prefix of each commit on `master`, which is the pull request
+title when GitHub squashes or the merge commits carry it:
 
-3. Wait for the **release** workflow. It has four jobs: **Checks** (the same five
-   jobs above), **Image**, **Binaries** and **GitHub Release**.
+| Commit prefix | Bump |
+|---|---|
+| `feat:` | minor |
+| `fix:`, `perf:`, `security:`, `deps:`, with any scope, as in `fix(deps):` | patch |
+| a `!` before the `:`, as in `feat!:`, or `BREAKING CHANGE:` in the body | major, or minor while the version is below `1.0.0` |
+| any other prefix (`docs`, `test`, `ci`, `chore`, `style`, `refactor`) | none |
 
-If a job fails, nothing is published twice: the tag stays, the workflow can be
-re-run from the failed job, and the GitHub Release is only created at the end.
-To release again with the same number, delete the tag and the release first.
+- Only the highest bump of the batch counts: one `feat!` makes the whole
+  release a major.
+- Commits with no version prefix alone produce nothing: the workflow runs the
+  checks and stops.
+- The first release is `v0.1.0`, whatever the commits are.
+- While the version is `0.x`, a breaking change bumps the minor: `0.3.2`
+  becomes `0.4.0`.
+
+So write pull request titles as `feat: ...` or `fix: ...`. The releases only
+run one at a time, in the order the commits reach `master`.
+
+The workflow has five jobs: **Checks**, **Next version**, **Image**, **Binaries**
+and **GitHub Release**. If one fails, re-run it from the failed jobs of the same
+run: the workflow takes up where it stopped and does not publish twice. The
+tag and the image stay without a GitHub Release until that run finishes, so do
+not start a second release before it does.
+
+**Run workflow** on the Actions page runs the same logic by hand, as a
+fallback for a run that was lost.
 
 ## What the release publishes
 
+- **Tag** `vX.Y.Z` on the commit that triggered the release.
 - **Image** `ghcr.io/thewisematrix/idunio-vault` for `linux/amd64` and
   `linux/arm64`, with the tags `vX.Y.Z` and `X.Y`. Tags move; the digest does
   not. Deployments pin the digest.
@@ -67,23 +90,24 @@ To release again with the same number, delete the tag and the release first.
 - **Binaries** `idunio-vault-X.Y.Z-linux-amd64` and
   `idunio-vault-X.Y.Z-linux-arm64`: static, for a host without Docker.
   `checksums.txt` holds their SHA-256 sums and is signed by cosign.
-- **GitHub Release** with the digest, the verification commands and the
-  binaries as assets.
+- **GitHub Release** with the commits grouped as Breaking changes, Features,
+  Bug fixes and performance, Security and Dependencies, the link to the full
+  changelog, the digest, the verification commands and the binaries as assets.
 
 ## Verify the image
 
-The signature certificate carries the identity of the workflow and the tag it
-ran for, and GitHub as the issuer.
+The signature certificate carries the identity of the workflow on `master` and
+GitHub as the issuer, so the same identity verifies every release.
 
 ```sh
 cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/thewisematrix/idunio-vault/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-identity https://github.com/thewisematrix/idunio-vault/.github/workflows/release.yml@refs/heads/master \
   ghcr.io/thewisematrix/idunio-vault@sha256:<digest>
 ```
 
-The release notes carry the same command with the tag and the digest filled
-in. To read the SBOM and the provenance:
+The release notes carry the same command with the digest filled in. To read the
+SBOM and the provenance:
 
 ```sh
 cosign download sbom ghcr.io/thewisematrix/idunio-vault@sha256:<digest>
@@ -101,7 +125,7 @@ cosign verify-blob \
   --bundle checksums.txt.bundle.pem \
   --signature checksums.txt.sig \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity https://github.com/thewisematrix/idunio-vault/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-identity https://github.com/thewisematrix/idunio-vault/.github/workflows/release.yml@refs/heads/master \
   checksums.txt
 ```
 
@@ -135,3 +159,7 @@ providers. Minor and patch updates arrive together in one weekly
 pull request; major updates and vulnerable dependencies arrive in their own
 pull request as soon as they are known. Dependabot is not used. Every pull
 request goes through the same checks and is merged by hand.
+
+Renovate titles its pull requests `fix(deps): ...`, so a merged dependency
+update, alone or with others, comes out as a patch release by itself: no one
+needs to change the title to get the version out.
