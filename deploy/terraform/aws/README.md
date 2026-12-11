@@ -3,60 +3,58 @@
 Creates one EC2 instance running the vault image with Docker, an S3 bucket for
 the backups and the least IAM access that connects both.
 
-The master key and the access tokens never enter Terraform or its state. They
-live in two Secrets Manager secrets that you create outside Terraform; the
-module receives only their ARNs. At every boot the instance reads them through
-its instance role into files on a `tmpfs` mounted on `/etc/idunio-vault`
-(mode `0400`, owned by the vault user). The container reads them through
-`VAULT_MASTER_KEYS_FILE` and `VAULT_ACCESS_TOKENS_FILE`: they are not
-environment variables, so `docker inspect` shows no secret. The `tmpfs` is
+The master key never enters Terraform or its state. It
+lives in one Secrets Manager secret that you create outside Terraform; the
+module receives only its ARN. At every boot the instance reads it through its
+instance role into a file on a `tmpfs` mounted on `/etc/idunio-vault` (mode
+`0400`, owned by the vault user). The container reads it through
+`VAULT_MASTER_KEYS_FILE`: it is not an environment variable, so `docker
+inspect` shows no secret. The `tmpfs` is
 empty again at the next boot.
 
 The vault always serves TLS. Give it a certificate (two more secrets) or let
 the instance generate a private certificate authority and a server certificate
 signed by it, and have the clients pin the CA certificate.
 
+Nothing is preset. Region, name, network, bucket, allowed CIDRs, image digest
+and secret name are required variables: copy `terraform.tfvars.example`, fill
+every value between `<` and `>`, and `terraform plan`.
+
 ## What it creates
 
 | Resource | Settings |
 |---|---|
 | S3 bucket | versioning on, public access blocked, ACLs disabled, bucket policy denying requests without TLS, default encryption `AES256` (SSE-S3) or `aws:kms` when `backup_kms_key_arn` is set, incomplete multipart uploads aborted after 7 days, non-current versions expired after `noncurrent_version_expiration_days`, optional Object Lock in governance mode |
-| IAM role and instance profile | `secretsmanager:GetSecretValue` on the secrets only, `s3` on the bucket prefix only without `s3:DeleteObjectVersion`, no `kms:*` unless you set a KMS key |
+| IAM role and instance profile | `secretsmanager:GetSecretValue` on the master keys secret (and the TLS secrets) only, `s3` on the bucket prefix only without `s3:DeleteObjectVersion`, no `kms:*` unless you set a KMS key |
 | Security group | inbound TCP `8080` from `allowed_cidrs` only, no SSH, all outbound |
 | EC2 Amazon Linux 2023 | IMDSv2 required, root EBS encrypted, optional data EBS encrypted on `/data` with `prevent_destroy` |
 | `idunio-vault.service` | systemd unit that fetches the secrets as files, mounts the data disk, prepares TLS and runs the container with `--read-only --cap-drop=ALL --security-opt=no-new-privileges` |
 
-## 1. Create the secrets outside Terraform
+## 1. Create the master keys secret outside Terraform
 
-Generate the values on your machine:
+Generate the value on your machine:
 
 ```sh
 openssl rand -base64 32
-openssl rand -hex 32
 ```
 
-The secret strings are exactly the values of `VAULT_MASTER_KEYS` and
-`VAULT_ACCESS_TOKENS` (`id:value,id:value`). Do not put a trailing newline or
-quotes in them.
+The secret string is exactly the value of `VAULT_MASTER_KEYS`
+(`id:value,id:value`). Do not put a trailing newline or quotes in it.
 
 ```sh
 aws secretsmanager create-secret \
-  --name idunio-vault/master-keys \
+  --name <name of the master keys secret> \
   --secret-string "mk-2026-12:$(openssl rand -base64 32)"
-
-aws secretsmanager create-secret \
-  --name idunio-vault/access-tokens \
-  --secret-string "api-1:$(openssl rand -hex 32)"
 ```
 
-Create the secrets in the same region as the instance. Save the ARNs the
-command prints; they are the two required variables. Keep the master key value
-in your password manager too: it is the only copy outside AWS.
+Create the secret in the same region as the instance. Save the ARN the command
+prints; it is the required variable. Keep the master key value in your
+password manager too: it is the only copy outside AWS.
 
-Old versions of these secrets stay in Secrets Manager. After replacing a
-token, delete the versions that still hold the old value:
-`aws secretsmanager list-versions --secret-id <arn>` then
-`aws secretsmanager delete-secret-version --secret-id <arn> --version-id <id> --version-stage AWSPREVIOUS`.
+Callers are not secrets. `client_public_keys` holds the public key of each
+caller (`id=<public key>@tenant-a|tenant-b:read`, separated by `;`) and goes
+into the tfvars file like any other setting. Generate a caller key pair with
+`idunio-vault generate-client-key` and keep the private half with the caller.
 
 ## 2. Pick the AMI and the image digest
 
@@ -67,10 +65,9 @@ the newest AMI would replace the instance on the next apply.
 aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text
 ```
 
-That AMI moves forward over time. Record the ID you got and keep using it; the
-instance ignores later changes of `ami_id` until you replace it on purpose.
-The image is always `ghcr.io/thewisematrix/idunio-vault@sha256:<digest>`, never
-a tag.
+Record the AMI ID you get and keep using it; the instance ignores later
+changes of `ami_id` until you replace it on purpose. The image is always
+`ghcr.io/thewisematrix/idunio-vault@sha256:<digest>`, never a tag.
 
 ## 3. TLS
 
@@ -94,9 +91,7 @@ cd deploy/terraform/aws
 cp terraform.tfvars.example terraform.tfvars
 ```
 
-Edit `terraform.tfvars`: `ami_id`, `image`, a globally unique
-`backup_bucket_name`, the two secret ARNs, and the CIDRs that may call the
-vault.
+Edit `terraform.tfvars`: every value between `<` and `>`.
 
 ```sh
 terraform init
@@ -133,38 +128,30 @@ curl --cacert /var/lib/idunio-vault-ca/ca.crt -fsS https://127.0.0.1:8080/readyz
 docker inspect idunio-vault --format '{{json .Config.Env}}'
 ```
 
-The last command lists the environment of the container: it holds paths and
-limits only, never the master key or a token.
-
-Session Manager makes root out of anyone in the account allowed to start a
-session on the instance, and root reads the secret files. It is off by
-default; when you turn it on, restrict `ssm:StartSession` to the people who
-may hold the master key
-(https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-access-control.html).
+The last command lists the environment of the container: it holds paths,
+public keys and limits only, never the master key.
 
 ## Variables
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `aws_region` | `us-east-1` | region of every resource |
-| `name` | `idunio-vault` | name prefix |
+| `aws_region` | required | region of every resource |
+| `name` | required | name prefix |
+| `availability_zone` | required | zone of the instance and the data volume |
+| `create_vpc` | required | `true` to create a VPC, `false` to use the default VPC of the region |
+| `vpc_cidr`, `private_subnet_cidr`, `public_subnet_cidr` | required | CIDRs of the created VPC and subnets |
+| `allowed_cidrs` | required | CIDRs allowed on port 8080 |
+| `assign_public_ip` | required | public IP; removes the NAT gateway and the VPC endpoints |
 | `image` | required | `ghcr.io/thewisematrix/idunio-vault@sha256:<digest>` |
 | `ami_id` | required | one specific Amazon Linux 2023 arm64 AMI |
-| `instance_type` | `t4g.small` | EC2 instance type (arm64 AMI) |
-| `create_vpc` | `false` | create a VPC instead of using the default VPC |
-| `vpc_cidr` | `10.40.0.0/16` | CIDR of the created VPC |
-| `private_subnet_cidr`, `public_subnet_cidr` | `10.40.1.0/24`, `10.40.2.0/24` | subnets of the created VPC |
-| `availability_zone` | first zone of the region | where the instance and data volume live |
-| `allowed_cidrs` | `["10.0.0.0/8"]` | CIDRs allowed on port 8080 |
-| `assign_public_ip` | `false` | public IP; removes the NAT gateway and the VPC endpoints |
-| `enable_session_manager` | `false` | attach `AmazonSSMManagedInstanceCore` |
-| `master_keys_secret_arn` | required | ARN of the secret holding `VAULT_MASTER_KEYS` |
-| `access_tokens_secret_arn` | required | ARN of the secret holding `VAULT_ACCESS_TOKENS` |
-| `access_token_scopes` | `""` | value of `VAULT_ACCESS_TOKEN_SCOPES` |
-| `tls_certificate_secret_arn`, `tls_private_key_secret_arn` | none | PEM certificate chain and private key as secret strings; when unset, the certificate is generated on the instance |
-| `tls_subject_alternative_names` | `["DNS:idunio-vault"]` | extra names of the generated certificate |
-| `secrets_kms_key_arn` | none | KMS key that encrypts the secrets, when it is not the default `aws/secretsmanager` |
 | `backup_bucket_name` | required | globally unique bucket name |
+| `master_keys_secret_arn` | required | ARN of the secret holding `VAULT_MASTER_KEYS` |
+| `client_public_keys` | required | value of `VAULT_CLIENT_PUBLIC_KEYS`, public keys only |
+| `instance_type` | `t4g.small` | EC2 instance type (arm64 AMI) |
+| `enable_session_manager` | `false` | attach `AmazonSSMManagedInstanceCore` |
+| `tls_certificate_secret_arn`, `tls_private_key_secret_arn` | none | PEM certificate chain and private key as secret strings; when unset, the certificate is generated on the instance |
+| `tls_subject_alternative_names` | `[]` | extra names of the generated certificate |
+| `secrets_kms_key_arn` | none | KMS key that encrypts the secrets, when it is not the default `aws/secretsmanager` |
 | `backup_prefix` | `""` | prefix the instance may use inside the bucket |
 | `backup_kms_key_arn` | none | KMS key of the bucket (SSE-KMS); the role gets `kms:Decrypt` and `kms:GenerateDataKey` on it |
 | `noncurrent_version_expiration_days` | `30` | days a non-current object version is kept |
@@ -207,7 +194,7 @@ versions by hand after it.
 - Restoring to a new instance: apply with the same `backup_bucket_name` and
   `backup_prefix` and an empty data volume. The vault restores `vault.db` from
   the bucket when the file is missing.
-- Changing a secret ARN, the scopes or any value that goes into the unit
+- Changing the secret ARN, the caller keys or any value that goes into the unit
   needs `terraform taint aws_instance.vault` to reach the instance.
 
 ## Sources

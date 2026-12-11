@@ -5,10 +5,14 @@ and copies every write to an S3 or GCS bucket in real time. The container:
 
 - runs as UID `65532`, without capabilities, with a read-only root filesystem
   and with `no-new-privileges`;
-- reads the master keys and the access tokens from files in `./secrets`, never
-  from environment variables, so `docker inspect` shows no secret;
+- reads the master keys from a file in `./secrets`, never from an environment
+  variable, so `docker inspect` shows no secret;
 - serves HTTPS from the certificate in `./tls`. Without a certificate it
   refuses to start.
+
+Each caller authenticates with its own key pair: it signs every request with
+an Ed25519 key and receives the data key sealed to its X25519 key. The vault
+only knows the public keys, which are plain configuration.
 
 ## 0. Pin the release
 
@@ -30,31 +34,45 @@ Create one access key that can only read, write, list and delete objects under
 that prefix. On AWS or Google Cloud give the VM its instance identity instead
 of a static key.
 
-## 2. Generate the master key and the access tokens
+## 2. Generate the master key and the caller keys
 
-Run on your own machine, not on the VM:
+Run on your own machine, not on the VM.
+
+The master key is 32 random bytes:
 
 ```sh
 openssl rand -base64 32
-openssl rand -hex 32
 ```
 
-The first value is the master key (32 bytes, base64). The second is an access
-token.
+`VAULT_MASTER_KEYS_FILE` points to a file whose content is a comma-separated
+list of `id:key`. The key is the base64 value. The id is a short name you
+choose, for example `mk-2026-12`. The first entry is the current key. Ids must
+not contain `:` or `,`.
 
-- `VAULT_MASTER_KEYS_FILE` points to a file whose content is a comma-separated
-  list of `id:key`. The key is the base64 value. The id is a short name you
-  choose, for example `mk-2026-12`. The first entry is the current key.
-- `VAULT_ACCESS_TOKENS_FILE` points to a file whose content is a
-  comma-separated list of `id:token`. The id is a short name you choose and is
-  what the access log records.
-- Ids must not contain `:` or `,`. Tokens must not contain `,`.
-- `VAULT_ACCESS_TOKEN_SCOPES` (optional) limits which tenants each token may
-  use: `id=tenant1|tenant2;id2=*`. A token without an entry can use every
-  tenant. The suffix `:read` makes a token that cannot create keys.
+Each caller (for example the Idunio) has a key pair. Generate one with the
+vault itself and keep the private half with the caller:
 
-Keep the master key in your password manager or secret manager. Losing it means
-losing every data key: the backups are useless without it.
+```sh
+docker run --rm <image> generate-client-key
+```
+
+The command prints the private key on standard output only: store it with the
+caller and never in this repository, in the `.env` file or in a log. The
+public half goes into `VAULT_CLIENT_PUBLIC_KEYS`, a semicolon-separated list:
+
+```text
+idunio=<public key>@tenant-a|tenant-b;analytics=<public key>@*:read
+```
+
+- `id` is a short name you choose and is what the access log records.
+- After `@` come the tenants the caller may use, separated by `|`; `*` means
+  every tenant. Without `@` the caller may use every tenant.
+- The suffix `:read` makes a caller that cannot create keys.
+- Several entries allow replacing the key of a caller without downtime.
+
+Public keys are not secrets. Keep the master key in your password manager or
+secret manager. Losing it means losing every data key: the backups are useless
+without it.
 
 ## 3. Write the secrets, the certificate and the environment file
 
@@ -68,11 +86,10 @@ curl -fsSLo .env vault.env.example
 chmod 600 .env
 ```
 
-Write the two secret files. The content is exactly the list, on one line:
+Write the master keys file. The content is exactly the list, on one line:
 
 ```sh
 printf '%s' 'mk-2026-12:<openssl rand -base64 32>'  > secrets/master-keys
-printf '%s' 'api-1:<openssl rand -hex 32>'          > secrets/access-tokens
 ```
 
 TLS certificate and key in `tls/tls.crt` and `tls/tls.key`. Use a certificate
@@ -95,8 +112,8 @@ cd ..
 The container runs as UID `65532`, so it has to be able to read those files:
 
 ```sh
-sudo chown 65532:65532 secrets/master-keys secrets/access-tokens tls/tls.key
-sudo chmod 0400 secrets/master-keys secrets/access-tokens tls/tls.key
+sudo chown 65532:65532 secrets/master-keys tls/tls.key
+sudo chmod 0400 secrets/master-keys tls/tls.key
 sudo chmod 0444 tls/tls.crt
 ```
 
@@ -105,11 +122,11 @@ Edit `.env`:
 ```dotenv
 VAULT_IMAGE=ghcr.io/thewisematrix/idunio-vault@sha256:<digest>
 VAULT_MASTER_KEYS_FILE=/etc/idunio-vault/secrets/master-keys
-VAULT_ACCESS_TOKENS_FILE=/etc/idunio-vault/secrets/access-tokens
+VAULT_CLIENT_PUBLIC_KEYS=idunio=<public key>@*
 VAULT_LISTEN_ADDR=:8080
 VAULT_DATA_DIR=/data
-VAULT_BACKUP_URL=s3://my-company-vault/idunio-vault
-VAULT_BACKUP_REGION=us-east-1
+VAULT_BACKUP_URL=<s3://bucket/prefix or gs://bucket/prefix>
+VAULT_BACKUP_REGION=<S3 region>
 VAULT_TLS_CERT_FILE=/etc/idunio-vault/tls/tls.crt
 VAULT_TLS_KEY_FILE=/etc/idunio-vault/tls/tls.key
 AWS_ACCESS_KEY_ID=<access key id>
@@ -120,9 +137,8 @@ AWS_SECRET_ACCESS_KEY=<secret access key>
 |---|---|---|
 | `VAULT_MASTER_KEYS_FILE` | one of the two | file with the comma-separated `id:key-base64` list (32 bytes each); the first is the current key |
 | `VAULT_MASTER_KEYS` | one of the two | the same list as an environment variable. The deployment files use the file form only. |
-| `VAULT_ACCESS_TOKENS_FILE` | one of the two | file with the comma-separated `id:token` list |
-| `VAULT_ACCESS_TOKENS` | one of the two | the same list as an environment variable |
-| `VAULT_ACCESS_TOKEN_SCOPES` | no | `id=tenant1\|tenant2;id2=*`; a token without an entry can use every tenant; `id=...:read` cannot create keys |
+| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2:read`; public keys, not secrets |
+| `VAULT_CLIENT_PUBLIC_KEYS_FILE` | one of the two | file with the same list |
 | `VAULT_LISTEN_ADDR` | no, `:8080` | HTTP listen address |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes | certificate chain and private key; without them the vault refuses to start |
 | `VAULT_ALLOW_PLAINTEXT_HTTP` | no, `false` | `true` only behind a proxy or service mesh that terminates TLS |
@@ -131,7 +147,7 @@ AWS_SECRET_ACCESS_KEY=<secret access key>
 | `VAULT_BACKUP_ENDPOINT` | no | S3-compatible endpoint (MinIO, R2, ...). Use an `https://` endpoint unless it is only reachable from this host. |
 | `VAULT_BACKUP_REGION` | no | S3 region |
 | `VAULT_BACKUP_REQUEST_TIMEOUT` | no, `10s` | deadline of every call to the bucket |
-| `VAULT_RATE_LIMIT_PER_SECOND` | no, `50` | requests per second and per token; above it the vault answers 429 |
+| `VAULT_RATE_LIMIT_PER_SECOND` | no, `50` | requests per second and per caller key; above it the vault answers 429 |
 | `VAULT_ACCESS_LOG_RETENTION_DAYS` | no, `400` | how long the access log is kept |
 
 Leave out the optional variables you do not use. Do not set them to an empty
@@ -139,7 +155,7 @@ value.
 
 `VAULT_PUBLISH_ADDR` (`.env`) is the host address and port Compose publishes
 the vault on. The default, `127.0.0.1:8080`, keeps the vault on the host. Set
-`VAULT_PUBLISH_ADDR=10.0.0.10:8080` to serve TLS from the vault itself on a
+`VAULT_PUBLISH_ADDR=<private address>:8080` to serve TLS from the vault itself on a
 private address.
 
 For GCS the credentials come from Google Application Default Credentials. For

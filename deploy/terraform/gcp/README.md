@@ -4,18 +4,23 @@ Creates one Compute Engine instance (Debian 12 + Docker) running the vault
 image, a GCS bucket for the backups, a service account with the least access
 that connects both, and a firewall rule that opens only the vault port.
 
-The master key and the access tokens never enter Terraform or its state. They
-live in two Secret Manager secrets that you create outside Terraform; the
-module receives only their names. At every boot the instance reads them
-through its service account into files on a `tmpfs` mounted on
-`/etc/idunio-vault` (mode `0400`, owned by the vault user). The container
-reads them through `VAULT_MASTER_KEYS_FILE` and `VAULT_ACCESS_TOKENS_FILE`:
-they are not environment variables, so `docker inspect` shows no secret. The
+The master key never enters Terraform or its state. It
+lives in one Secret Manager secret that you create outside Terraform; the
+module receives only its name. At every boot the instance reads it through its
+service account into a file on a `tmpfs` mounted on `/etc/idunio-vault` (mode
+`0400`, owned by the vault user). The container reads it through
+`VAULT_MASTER_KEYS_FILE`: it is not an environment variable, so `docker
+inspect` shows no secret. The
 `tmpfs` is empty again at the next boot.
 
 The vault always serves TLS. Give it a certificate (two more secrets) or let
 the instance generate a private certificate authority and a server certificate
 signed by it, and have the clients pin the CA certificate.
+
+Nothing is preset. Project, region, zone, name, network, bucket, bucket
+location, allowed CIDRs, image digest and secret name are required variables:
+copy `terraform.tfvars.example`, fill every value between `<` and `>`, and
+`terraform plan`.
 
 ## What it creates
 
@@ -23,7 +28,7 @@ signed by it, and have the clients pin the CA certificate.
 |---|---|
 | GCS bucket | versioning on, uniform bucket-level access, public access prevention enforced, soft delete for `soft_delete_retention_days`, archived generations deleted after `noncurrent_version_expiration_days`, optional Cloud KMS key, incomplete multipart uploads aborted after 7 days |
 | Service account | a project custom role on that bucket only: create, get, list, update and delete live objects; an IAM condition limits it to `backup_prefix` when set. It cannot change the bucket, its IAM or its lifecycle, and has no admin role |
-| IAM | `roles/secretmanager.secretAccessor` on the two secrets only (plus the TLS secrets); with `backup_kms_key`, the encrypter/decrypter role on the key for the service account and for the Cloud Storage service account of the project |
+| IAM | `roles/secretmanager.secretAccessor` on the master keys secret only (plus the TLS secrets); with `backup_kms_key`, the encrypter/decrypter role on the key for the service account and for the Cloud Storage service account of the project |
 | VPC, subnet, Cloud NAT | dedicated network without public IPs; Cloud NAT gives outbound internet |
 | Firewall rules | inbound TCP `8080` from `allowed_cidrs` only; SSH from Identity-Aware Proxy only when `allow_iap_ssh` is true |
 | Compute Engine Debian 12 | shielded VM, scope `cloud-platform`, startup script that runs at every boot and is idempotent, boot disk and optional data disk with `prevent_destroy` |
@@ -32,34 +37,29 @@ signed by it, and have the clients pin the CA certificate.
 GCS serves objects over TLS only on its default configuration; the bucket
 keeps the Google default of refusing plain HTTP (`ssl: false` is never set).
 
-## 1. Create the secrets outside Terraform
+## 1. Create the master keys secret outside Terraform
 
-Generate the values on your machine:
+Generate the value on your machine:
 
 ```sh
 openssl rand -base64 32
-openssl rand -hex 32
 ```
 
-The secret payloads are exactly the values of `VAULT_MASTER_KEYS` and
-`VAULT_ACCESS_TOKENS` (`id:value,id:value`). Do not add a trailing newline or
-quotes.
+The secret payload is exactly the value of `VAULT_MASTER_KEYS`
+(`id:value,id:value`). Do not add a trailing newline or quotes.
 
 ```sh
 printf '%s' "mk-2026-12:$(openssl rand -base64 32)" \
-  | gcloud secrets create idunio-vault-master-keys --replication-policy=automatic --data-file=-
-
-printf '%s' "api-1:$(openssl rand -hex 32)" \
-  | gcloud secrets create idunio-vault-access-tokens --replication-policy=automatic --data-file=-
+  | gcloud secrets create <name of the master keys secret> --replication-policy=automatic --data-file=-
 ```
 
 Keep the master key value in your password manager too: it is the only copy
 outside Google Cloud.
 
-Old versions of these secrets stay in Secret Manager. After replacing a
-token, destroy the versions that still hold the old value:
-`gcloud secrets versions list idunio-vault-access-tokens` then
-`gcloud secrets versions destroy idunio-vault-access-tokens --version=<number>`.
+Callers are not secrets. `client_public_keys` holds the public key of each
+caller (`id=<public key>@tenant-a|tenant-b:read`, separated by `;`) and goes
+into the tfvars file like any other setting. Generate a caller key pair with
+`idunio-vault generate-client-key` and keep the private half with the caller.
 
 ## 2. Pick the image name and the image digest
 
@@ -96,9 +96,7 @@ cd deploy/terraform/gcp
 cp terraform.tfvars.example terraform.tfvars
 ```
 
-Edit `terraform.tfvars`: `project_id`, `machine_image_name`, `image`, a
-globally unique `backup_bucket_name`, the two secret names and the CIDRs that
-may call the vault.
+Edit `terraform.tfvars`: every value between `<` and `>`.
 
 ```sh
 gcloud services enable compute.googleapis.com storage.googleapis.com secretmanager.googleapis.com
@@ -119,7 +117,7 @@ disk is reattached and the vault continues on the same database.
 With `allow_iap_ssh = true` and a user holding `roles/compute.osAdminLogin`:
 
 ```sh
-gcloud compute ssh idunio-vault --zone us-central1-a --tunnel-through-iap
+gcloud compute ssh <instance name> --zone <zone> --tunnel-through-iap
 ```
 
 On the instance:
@@ -131,36 +129,31 @@ curl --cacert /var/lib/idunio-vault-ca/ca.crt -fsS https://127.0.0.1:8080/readyz
 docker inspect idunio-vault --format '{{json .Config.Env}}'
 ```
 
-The last command lists the environment of the container: it holds paths and
-limits only, never the master key or a token.
-
-IAP SSH makes root out of anyone with the OS Login roles on the instance, and
-root reads the secret files. It is off by default; when you turn it on, grant
-`roles/compute.osLogin` and `roles/compute.osAdminLogin` only to the people
-who may hold the master key.
+The last command lists the environment of the container: it holds paths,
+public keys and limits only, never the master key.
 
 ## Variables
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `project_id` | required | project for every resource |
-| `gcp_region`, `gcp_zone` | `us-central1`, `us-central1-a` | region and zone |
-| `name` | `idunio-vault` | name prefix |
+| `gcp_region`, `gcp_zone` | required | region and zone |
+| `name` | required | name prefix |
 | `image` | required | `ghcr.io/thewisematrix/idunio-vault@sha256:<digest>` |
-| `machine_image_name`, `machine_image_project` | required, `debian-cloud` | one specific Debian 12 image |
-| `machine_type` | `e2-small` | machine type |
-| `network_cidr` | `10.40.1.0/24` | CIDR of the subnet |
-| `allowed_cidrs` | `["10.0.0.0/8"]` | CIDRs allowed on port 8080 |
-| `assign_public_ip` | `false` | external IP; removes Cloud NAT |
-| `allow_iap_ssh` | `false` | SSH through Identity-Aware Proxy and OS Login |
-| `master_keys_secret_name` | required | name of the secret holding `VAULT_MASTER_KEYS` |
-| `access_tokens_secret_name` | required | name of the secret holding `VAULT_ACCESS_TOKENS` |
-| `access_token_scopes` | `""` | value of `VAULT_ACCESS_TOKEN_SCOPES` |
-| `tls_certificate_secret_name`, `tls_private_key_secret_name` | none | PEM certificate chain and private key; when unset, the certificate is generated on the instance |
-| `tls_subject_alternative_names` | `["DNS:idunio-vault"]` | extra names of the generated certificate |
+| `machine_image_name` | required | one specific Debian 12 image |
+| `machine_image_project` | `debian-cloud` | project that publishes the image |
+| `network_cidr` | required | CIDR of the subnet |
+| `allowed_cidrs` | required | CIDRs allowed on port 8080 |
+| `assign_public_ip` | required | external IP; removes Cloud NAT |
 | `backup_bucket_name` | required | globally unique bucket name |
+| `bucket_location` | required | bucket location |
+| `master_keys_secret_name` | required | name of the secret holding `VAULT_MASTER_KEYS` |
+| `client_public_keys` | required | value of `VAULT_CLIENT_PUBLIC_KEYS`, public keys only |
+| `machine_type` | `e2-small` | machine type |
+| `allow_iap_ssh` | `false` | SSH through Identity-Aware Proxy and OS Login |
+| `tls_certificate_secret_name`, `tls_private_key_secret_name` | none | PEM certificate chain and private key; when unset, the certificate is generated on the instance |
+| `tls_subject_alternative_names` | `[]` | extra names of the generated certificate |
 | `backup_prefix` | `""` | prefix the vault writes to inside the bucket and the only one the service account can use |
-| `bucket_location` | `US` | bucket location |
 | `backup_kms_key` | none | Cloud KMS key for the bucket |
 | `noncurrent_version_expiration_days` | `30` | days an archived generation is kept |
 | `soft_delete_retention_days` | `90` | days a deleted object or generation stays recoverable |

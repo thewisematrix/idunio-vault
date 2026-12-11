@@ -1,13 +1,11 @@
 variable "aws_region" {
   description = "AWS region for every resource, including the Secrets Manager secrets read at boot."
   type        = string
-  default     = "us-east-1"
 }
 
 variable "name" {
   description = "Name prefix for the bucket, the instance, the security group and the IAM role."
   type        = string
-  default     = "idunio-vault"
 }
 
 variable "image" {
@@ -31,7 +29,7 @@ variable "ami_id" {
 }
 
 variable "instance_type" {
-  description = "EC2 instance type. It must match the architecture of ami_id (arm64 for the default)."
+  description = "EC2 instance type. It must match the architecture of ami_id (arm64 for Amazon Linux 2023)."
   type        = string
   default     = "t4g.small"
 }
@@ -39,37 +37,31 @@ variable "instance_type" {
 variable "create_vpc" {
   description = "Create a dedicated VPC. When false, the instance goes into the default VPC of the region."
   type        = bool
-  default     = false
 }
 
 variable "vpc_cidr" {
   description = "CIDR block of the created VPC. Only used when create_vpc is true."
   type        = string
-  default     = "10.40.0.0/16"
 }
 
 variable "private_subnet_cidr" {
   description = "CIDR block of the created subnet that holds the instance. Only used when create_vpc is true and assign_public_ip is false."
   type        = string
-  default     = "10.40.1.0/24"
 }
 
 variable "public_subnet_cidr" {
   description = "CIDR block of the created subnet with a route to the internet gateway. Only used when create_vpc is true."
   type        = string
-  default     = "10.40.2.0/24"
 }
 
 variable "availability_zone" {
   description = "Availability zone for the instance. When null, the first zone of the region is used."
   type        = string
-  default     = null
 }
 
 variable "allowed_cidrs" {
   description = "CIDR blocks allowed to reach the vault port. Nothing else can reach the instance."
   type        = list(string)
-  default     = ["10.0.0.0/8"]
 
   validation {
     condition     = length(var.allowed_cidrs) > 0
@@ -104,20 +96,14 @@ variable "master_keys_secret_arn" {
   }
 }
 
-variable "access_tokens_secret_arn" {
-  description = "ARN of an existing Secrets Manager secret whose string is the value of VAULT_ACCESS_TOKENS. Created outside Terraform."
+variable "client_public_keys" {
+  description = "Value of VAULT_CLIENT_PUBLIC_KEYS: id=<public key>;id2=<public key>@tenant-a|tenant-b:read. Public keys only, so it is plain configuration. Each caller is one Ed25519 signing key and one X25519 key; the key format is in the README of the repository."
   type        = string
 
   validation {
-    condition     = can(regex("^arn:aws:secretsmanager:", var.access_tokens_secret_arn))
-    error_message = "access_tokens_secret_arn must be the ARN of a Secrets Manager secret."
+    condition     = can(regex("^[^=;[:space:]]+=[^;[:space:]]+(;[^=;[:space:]]+=[^;[:space:]]+)*$", var.client_public_keys))
+    error_message = "client_public_keys must be a semicolon-separated list of id=<public key> entries without spaces or newlines."
   }
-}
-
-variable "access_token_scopes" {
-  description = "Value of VAULT_ACCESS_TOKEN_SCOPES: id=tenant1|tenant2;id2=*. Empty leaves every token allowed to use every tenant. Not a secret, but it is not stored in Terraform state when you pass it with -var."
-  type        = string
-  default     = ""
 }
 
 variable "tls_certificate_secret_arn" {
@@ -140,11 +126,11 @@ variable "tls_private_key_secret_arn" {
 variable "tls_subject_alternative_names" {
   description = "Extra subject alternative names of the generated server certificate, each already typed, for example DNS:vault.internal or IP:10.0.0.10. The private IP of the instance is always included."
   type        = list(string)
-  default     = ["DNS:idunio-vault"]
+  default     = []
 }
 
 variable "secrets_kms_key_arn" {
-  description = "ARN of the customer managed KMS key that encrypts the four secrets. Only needed when they do not use the default aws/secretsmanager key."
+  description = "ARN of the customer managed KMS key that encrypts the secrets. Only needed when they do not use the default aws/secretsmanager key."
   type        = string
   default     = null
 }

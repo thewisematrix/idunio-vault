@@ -2,7 +2,7 @@ name: idunio-vault
 
 services:
   vault:
-    image: ${VAULT_IMAGE:?set VAULT_IMAGE in .env to ghcr.io/thewisematrix/idunio-vault@sha256:<digest>}
+    image: ${VAULT_IMAGE:?set VAULT_IMAGE in .env to ghcr.io/thewisematrix/idunio-vault@sha256:<digest of the release>}
     container_name: idunio-vault
     command: ["serve"]
     user: "65532:65532"

@@ -1,19 +1,20 @@
-aws_region  = "us-east-1"
-name        = "idunio-vault"
+aws_region        = "<AWS region>"
+name              = "<name prefix for the instance, bucket, security group and IAM role>"
+availability_zone = "<availability zone>"
 
-image  = "ghcr.io/thewisematrix/idunio-vault@sha256:REPLACE_WITH_THE_64_HEX_CHARACTERS_OF_THE_RELEASE_DIGEST"
-ami_id = "ami-REPLACE_WITH_ONE_AMAZON_LINUX_2023_ARM64_AMI_ID"
+image  = "ghcr.io/thewisematrix/idunio-vault@sha256:<64 hexadecimal characters of the release digest>"
+ami_id = "ami-<ID of one Amazon Linux 2023 arm64 AMI>"
 
-create_vpc      = false
-allowed_cidrs   = ["10.0.0.0/8"]
-assign_public_ip = false
+create_vpc         = <true to create a VPC, false to use the default VPC of the region>
+vpc_cidr           = "<CIDR block of the created VPC>"
+private_subnet_cidr = "<CIDR block of the created private subnet>"
+public_subnet_cidr  = "<CIDR block of the created public subnet>"
+allowed_cidrs     = ["<CIDR block allowed to reach the vault>"]
+assign_public_ip  = <true or false>
 
-backup_bucket_name = "REPLACE_WITH_A_GLOBALLY_UNIQUE_BUCKET_NAME"
-backup_prefix      = "idunio-vault"
+backup_bucket_name = "<globally unique bucket name>"
+backup_prefix      = "<prefix inside the bucket>"
 
-master_keys_secret_arn   = "arn:aws:secretsmanager:us-east-1:111111111111:secret:idunio-vault/master-keys-XXXXXX"
-access_tokens_secret_arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:idunio-vault/access-tokens-XXXXXX"
+master_keys_secret_arn = "arn:aws:secretsmanager:<region>:<account>:secret:<name of the master keys secret>"
 
-instance_type       = "t4g.small"
-data_disk_size_gb   = 20
-root_volume_size_gb = 20
+client_public_keys = "<id>=<public key>;<id>=<public key>@<tenant>|<tenant>"

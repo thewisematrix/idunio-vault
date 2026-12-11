@@ -1,22 +1,19 @@
-project_id  = "REPLACE_WITH_YOUR_PROJECT_ID"
-gcp_region  = "us-central1"
-gcp_zone    = "us-central1-a"
-name        = "idunio-vault"
+project_id  = "<Google Cloud project ID>"
+gcp_region  = "<region>"
+gcp_zone    = "<zone>"
+name        = "<name prefix for the instance, bucket, service account and firewall rules>"
 
-image             = "ghcr.io/thewisematrix/idunio-vault@sha256:REPLACE_WITH_THE_64_HEX_CHARACTERS_OF_THE_RELEASE_DIGEST"
-machine_image_name = "debian-12-REPLACE_WITH_ONE_SPECIFIC_IMAGE_NAME"
+image              = "ghcr.io/thewisematrix/idunio-vault@sha256:<64 hexadecimal characters of the release digest>"
+machine_image_name = "<name of one specific Debian 12 image>"
 
-allowed_cidrs    = ["10.0.0.0/8"]
-assign_public_ip = false
-allow_iap_ssh    = false
+network_cidr     = "<CIDR block of the created subnet>"
+allowed_cidrs   = ["<CIDR block allowed to reach the vault>"]
+assign_public_ip = <true or false>
 
-backup_bucket_name = "REPLACE_WITH_A_GLOBALLY_UNIQUE_BUCKET_NAME"
-backup_prefix      = "idunio-vault"
-bucket_location    = "US"
+backup_bucket_name = "<globally unique bucket name>"
+backup_prefix      = "<prefix inside the bucket>"
+bucket_location    = "<bucket location: US, EU or a region>"
 
-master_keys_secret_name   = "idunio-vault-master-keys"
-access_tokens_secret_name = "idunio-vault-access-tokens"
+master_keys_secret_name = "<name of the Secret Manager secret holding the master keys>"
 
-machine_type       = "e2-small"
-data_disk_size_gb  = 20
-boot_disk_size_gb  = 20
+client_public_keys = "<id>=<public key>;<id>=<public key>@<tenant>|<tenant>"

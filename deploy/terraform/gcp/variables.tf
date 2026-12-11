@@ -6,19 +6,16 @@ variable "project_id" {
 variable "gcp_region" {
   description = "Google Cloud region."
   type        = string
-  default     = "us-central1"
 }
 
 variable "gcp_zone" {
   description = "Google Cloud zone for the instance and its disks."
   type        = string
-  default     = "us-central1-a"
 }
 
 variable "name" {
   description = "Name prefix for the bucket, the instance, the service account and the firewall rule."
   type        = string
-  default     = "idunio-vault"
 }
 
 variable "image" {
@@ -56,13 +53,11 @@ variable "machine_type" {
 variable "network_cidr" {
   description = "CIDR block of the VPC subnet created for the instance."
   type        = string
-  default     = "10.40.1.0/24"
 }
 
 variable "allowed_cidrs" {
   description = "CIDR blocks allowed to reach the vault port. Nothing else can reach the instance."
   type        = list(string)
-  default     = ["10.0.0.0/8"]
 
   validation {
     condition     = length(var.allowed_cidrs) > 0
@@ -73,7 +68,6 @@ variable "allowed_cidrs" {
 variable "assign_public_ip" {
   description = "Give the instance an external IP. The vault always serves TLS."
   type        = bool
-  default     = false
 
   validation {
     condition     = !var.assign_public_ip || !contains(var.allowed_cidrs, "0.0.0.0/0")
@@ -97,20 +91,14 @@ variable "master_keys_secret_name" {
   }
 }
 
-variable "access_tokens_secret_name" {
-  description = "Name of an existing Secret Manager secret whose latest version is the value of VAULT_ACCESS_TOKENS. Created outside Terraform."
+variable "client_public_keys" {
+  description = "Value of VAULT_CLIENT_PUBLIC_KEYS: id=<public key>;id2=<public key>@tenant-a|tenant-b:read. Public keys only, so it is plain configuration. Each caller is one Ed25519 signing key and one X25519 key; the key format is in the README of the repository."
   type        = string
 
   validation {
-    condition     = length(trimspace(var.access_tokens_secret_name)) > 0
-    error_message = "access_tokens_secret_name must be the name of a Secret Manager secret."
+    condition     = can(regex("^[^=;[:space:]]+=[^;[:space:]]+(;[^=;[:space:]]+=[^;[:space:]]+)*$", var.client_public_keys))
+    error_message = "client_public_keys must be a semicolon-separated list of id=<public key> entries without spaces or newlines."
   }
-}
-
-variable "access_token_scopes" {
-  description = "Value of VAULT_ACCESS_TOKEN_SCOPES: id=tenant1|tenant2;id2=*. Empty leaves every token allowed to use every tenant."
-  type        = string
-  default     = ""
 }
 
 variable "tls_certificate_secret_name" {
@@ -133,7 +121,7 @@ variable "tls_private_key_secret_name" {
 variable "tls_subject_alternative_names" {
   description = "Extra subject alternative names of the generated server certificate, each already typed, for example DNS:vault.internal or IP:10.0.0.10. The internal IP of the instance is always included."
   type        = list(string)
-  default     = ["DNS:idunio-vault"]
+  default     = []
 }
 
 variable "backup_bucket_name" {
@@ -150,7 +138,6 @@ variable "backup_prefix" {
 variable "bucket_location" {
   description = "Location of the GCS bucket, for example US, EU or us-central1."
   type        = string
-  default     = "US"
 }
 
 variable "backup_kms_key" {
