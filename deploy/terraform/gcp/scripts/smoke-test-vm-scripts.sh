@@ -105,10 +105,24 @@ case "$config" in
 esac
 case "$last_arg" in
   */master-keys/versions/*)
-    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" \"{\\\"payload\\\":{\\\"data\\\":\\\"bWstMjAyNi0xMjpURVNU\\\"}}\"; fi
+    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then
+      exit 4
+    else
+      cat <<'"'"'IDUNIO_VAULT_MASTER_KEYS_JSON'"'"'
+{"payload":{"data":"bWstMjAyNi0xMjpURVNU"}}
+IDUNIO_VAULT_MASTER_KEYS_JSON
+    fi
     ;;
-  *tls-certificate*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\"}}" ;;
-  *tls-private-key*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t\"}}" ;;
+  *tls-certificate*)
+    cat <<'"'"'IDUNIO_VAULT_CERTIFICATE_JSON'"'"'
+{"payload":{"data":"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t"}}
+IDUNIO_VAULT_CERTIFICATE_JSON
+    ;;
+  *tls-private-key*)
+    cat <<'"'"'IDUNIO_VAULT_PRIVATE_KEY_JSON'"'"'
+{"payload":{"data":"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t"}}
+IDUNIO_VAULT_PRIVATE_KEY_JSON
+    ;;
   *) exit 5 ;;
 esac'
 
