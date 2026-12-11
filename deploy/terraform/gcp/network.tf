@@ -44,7 +44,7 @@ resource "google_compute_router_nat" "vault" {
   name                               = var.name
   router                             = google_compute_router.vault[0].name
   nat_ip_allocate_option             = "AUTO_ONLY"
-  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORK_RANGES"
+  source_subnetwork_ip_ranges_to_nat = "ALL_SUBNETWORK_ALL_IP_RANGES"
 }
 
 resource "google_compute_firewall" "vault_http" {
