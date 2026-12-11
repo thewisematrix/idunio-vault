@@ -9,8 +9,7 @@ locals {
       generated_tls              = local.generated_tls
       aws_region                 = local.region
       master_keys_secret_arn     = var.master_keys_secret_arn
-      access_tokens_secret_arn   = var.access_tokens_secret_arn
-      access_token_scopes        = var.access_token_scopes
+      client_public_keys         = var.client_public_keys
       tls_certificate_secret_arn = var.tls_certificate_secret_arn
       tls_private_key_secret_arn = var.tls_private_key_secret_arn
       tls_subject_alternative_names = join(" ", var.tls_subject_alternative_names)

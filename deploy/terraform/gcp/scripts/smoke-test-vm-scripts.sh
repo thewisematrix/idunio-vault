@@ -78,7 +78,6 @@ secrets_dir="$work/etc/idunio-vault/secrets"
 tls_dir="$work/etc/idunio-vault/tls"
 env_file="$work/etc/idunio-vault/vault.env"
 
-tokens_value='api-1:test-token-value-0000000000000000000000'
 
 write_stub curl 'last_arg="${!#}"
 if [ "${2:-}" != "--config" ]; then
@@ -97,21 +96,19 @@ case "$last_arg" in
   */secrets/master-keys/*)
     if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" "{\"payload\":{\"data\":\"bWstMjAyNi0xMjpURVNUIn0=\"}}" ; fi
     ;;
-  */secrets/access-tokens/*) printf "%s" "{\"payload\":{\"data\":\"YXBpLTE6VE9LRU4=\"}}" ;;
   *tls-certificate*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\"}}" ;;
   *tls-private-key*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t\"}}" ;;
   *) exit 5 ;;
 esac'
 
 master_value='mk-2026-12:TEST'
-tokens_value='api-1:TOKEN'
+client_keys_value='idunio=ed25519:dGVzdA.x25519:dGVzdA@tenant-a|tenant-b;job-1=ed25519:dGVzdDI=:read'
 
 fetch_env=(
   "VAULT_MASTER_KEYS_SECRET_ID=projects/test-project/secrets/idunio-vault/master-keys"
-  "VAULT_ACCESS_TOKENS_SECRET_ID=projects/test-project/secrets/idunio-vault/access-tokens"
+  "VAULT_CLIENT_PUBLIC_KEYS=$client_keys_value"
   "VAULT_TLS_CERTIFICATE_SECRET_ID="
   "VAULT_TLS_PRIVATE_KEY_SECRET_ID="
-  "VAULT_ACCESS_TOKEN_SCOPES="
   "VAULT_BACKUP_URL=gs://bucket/vault"
   "VAULT_RATE_LIMIT_PER_SECOND=50"
   "VAULT_ACCESS_LOG_RETENTION_DAYS=400"
@@ -125,20 +122,17 @@ else
 fi
 
 assert_equals "$master_value" "$(cat "$secrets_dir/master-keys")" "master keys file holds the secret without a trailing newline"
-assert_equals "$tokens_value" "$(cat "$secrets_dir/access-tokens")" "access tokens file holds the secret without a trailing newline"
+if [ -e "$secrets_dir/access-tokens" ]; then failed "fetch-secrets writes no access token file"; else pass "fetch-secrets writes no access token file"; fi
 assert_equals "400" "$(mode_of "$secrets_dir/master-keys")" "master keys file is 0400"
-assert_equals "400" "$(mode_of "$secrets_dir/access-tokens")" "access tokens file is 0400"
 assert_file_contains "$env_file" "VAULT_MASTER_KEYS_FILE=$secrets_dir/master-keys" "environment file points at the master keys file"
-assert_file_contains "$env_file" "VAULT_ACCESS_TOKENS_FILE=$secrets_dir/access-tokens" "environment file points at the access tokens file"
+assert_file_contains "$env_file" "VAULT_CLIENT_PUBLIC_KEYS=$client_keys_value" "environment file carries the client public keys"
 assert_file_contains "$env_file" "VAULT_BACKUP_URL=gs://bucket/vault" "environment file carries the backup URL"
 assert_file_lacks "$env_file" "$master_value" "environment file does not contain the master key"
-assert_file_lacks "$env_file" "$tokens_value" "environment file does not contain an access token"
-assert_file_lacks "$env_file" "VAULT_ACCESS_TOKEN_SCOPES" "environment file omits empty scopes"
+assert_file_lacks "$env_file" "VAULT_ACCESS_TOKEN" "environment file has no access token variable"
 
 if env "${fetch_env[@]}" \
   "VAULT_TLS_CERTIFICATE_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-certificate" \
   "VAULT_TLS_PRIVATE_KEY_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-private-key" \
-  "VAULT_ACCESS_TOKEN_SCOPES=api-1=tenant-a|tenant-b" \
   bash "$work/fetch-secrets.sh" 2>"$work/fetch-tls.err"; then
   pass "fetch-secrets succeeds with provided TLS and scopes"
 else
@@ -150,9 +144,8 @@ assert_equals "-----BEGIN PRIVATE KEY-----" "$(cat "$tls_dir/tls.key")" "provide
 assert_equals "400" "$(mode_of "$tls_dir/tls.key")" "provided private key is 0400"
 assert_file_contains "$env_file" "VAULT_TLS_CERT_FILE=$tls_dir/tls.crt" "environment file points at the certificate"
 assert_file_contains "$env_file" "VAULT_TLS_KEY_FILE=$tls_dir/tls.key" "environment file points at the private key"
-assert_file_contains "$env_file" "VAULT_ACCESS_TOKEN_SCOPES=api-1=tenant-a|tenant-b" "environment file carries the scopes"
 
-rm -f "$secrets_dir/master-keys" "$secrets_dir/access-tokens" "$env_file"
+rm -f "$secrets_dir/master-keys" "$env_file"
 
 if env "${fetch_env[@]}" "SMOKE_EMPTY_SECRET=1" bash "$work/fetch-secrets.sh" 2>"$work/fetch-empty.err"; then
   failed "fetch-secrets fails when the master keys secret is empty"

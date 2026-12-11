@@ -17,9 +17,8 @@ revisionHistoryLimit: 2
 existingSecret:
   name: ""
   masterKeysKey: VAULT_MASTER_KEYS
-  accessTokensKey: VAULT_ACCESS_TOKENS
 
-accessTokenScopes: ""
+clientPublicKeys: ""
 
 vault:
   listenAddr: ":8080"

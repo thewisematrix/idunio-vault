@@ -44,18 +44,14 @@ write_file() {
 }
 
 write_file "$secrets_dir/master-keys" 0400 65532:65532 "$(fetch "$VAULT_MASTER_KEYS_SECRET_ID")"
-write_file "$secrets_dir/access-tokens" 0400 65532:65532 "$(fetch "$VAULT_ACCESS_TOKENS_SECRET_ID")"
 
 {
   printf 'VAULT_MASTER_KEYS_FILE=%s\n' "$secrets_dir/master-keys"
-  printf 'VAULT_ACCESS_TOKENS_FILE=%s\n' "$secrets_dir/access-tokens"
+  printf 'VAULT_CLIENT_PUBLIC_KEYS=%s\n' "$VAULT_CLIENT_PUBLIC_KEYS"
   printf 'VAULT_BACKUP_URL=%s\n' "$VAULT_BACKUP_URL"
   printf 'VAULT_RATE_LIMIT_PER_SECOND=%s\n' "$VAULT_RATE_LIMIT_PER_SECOND"
   printf 'VAULT_ACCESS_LOG_RETENTION_DAYS=%s\n' "$VAULT_ACCESS_LOG_RETENTION_DAYS"
   printf 'VAULT_BACKUP_REQUEST_TIMEOUT=%s\n' "$VAULT_BACKUP_REQUEST_TIMEOUT"
-  if [ -n "$VAULT_ACCESS_TOKEN_SCOPES" ]; then
-    printf 'VAULT_ACCESS_TOKEN_SCOPES=%s\n' "$VAULT_ACCESS_TOKEN_SCOPES"
-  fi
 } > "$env_tmp"
 
 if [ -n "$VAULT_TLS_CERTIFICATE_SECRET_ID" ]; then

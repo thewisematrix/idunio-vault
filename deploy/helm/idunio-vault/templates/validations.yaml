@@ -1,3 +1,12 @@
+{{- if not .Values.existingSecret.name }}
+{{- fail "existingSecret.name is required: the name of the Kubernetes Secret that holds VAULT_MASTER_KEYS. It is the only secret the vault needs besides the TLS certificate." }}
+{{- end }}
+{{- if not .Values.clientPublicKeys }}
+{{- fail "clientPublicKeys is required: the value of VAULT_CLIENT_PUBLIC_KEYS, id=<public key>;id2=<public key>@tenant-a|tenant-b:read. Public keys are not secrets, so they go in the values." }}
+{{- end }}
+{{- if not .Values.backup.url }}
+{{- fail "backup.url is required: s3://bucket/prefix or gs://bucket/prefix, a prefix this vault alone uses." }}
+{{- end }}
 {{- if and (not .Values.image.digest) (not .Values.image.allowTagWithoutDigest) }}
 {{- fail "image.digest is required: set it to sha256:<digest> of the release you verified. image.allowTagWithoutDigest exists for a throwaway cluster only." }}
 {{- end }}

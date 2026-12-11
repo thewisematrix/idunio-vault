@@ -11,10 +11,7 @@ RequiresMountsFor=-/var/lib/idunio-vault
 [Service]
 Environment="AWS_REGION=${aws_region}"
 Environment="VAULT_MASTER_KEYS_SECRET_ARN=${master_keys_secret_arn}"
-Environment="VAULT_ACCESS_TOKENS_SECRET_ARN=${access_tokens_secret_arn}"
-%{ if access_token_scopes != "" }
-Environment="VAULT_ACCESS_TOKEN_SCOPES=${access_token_scopes}"
-%{ endif }
+Environment="VAULT_CLIENT_PUBLIC_KEYS=${client_public_keys}"
 %{ if !generated_tls }
 Environment="VAULT_TLS_CERTIFICATE_SECRET_ARN=${tls_certificate_secret_arn}"
 Environment="VAULT_TLS_PRIVATE_KEY_SECRET_ARN=${tls_private_key_secret_arn}"

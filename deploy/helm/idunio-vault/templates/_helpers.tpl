@@ -63,8 +63,6 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
   value: {{ .Values.vault.dataDir | quote }}
 - name: VAULT_MASTER_KEYS_FILE
   value: /etc/idunio-vault/secrets/master-keys
-- name: VAULT_ACCESS_TOKENS_FILE
-  value: /etc/idunio-vault/secrets/access-tokens
 - name: VAULT_BACKUP_URL
   value: {{ .Values.backup.url | quote }}
 {{- if .Values.backup.endpoint }}
@@ -75,10 +73,8 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
 - name: VAULT_BACKUP_REGION
   value: {{ .Values.backup.region | quote }}
 {{- end }}
-{{- if .Values.accessTokenScopes }}
-- name: VAULT_ACCESS_TOKEN_SCOPES
-  value: {{ .Values.accessTokenScopes | quote }}
-{{- end }}
+- name: VAULT_CLIENT_PUBLIC_KEYS
+  value: {{ .Values.clientPublicKeys | quote }}
 - name: VAULT_RATE_LIMIT_PER_SECOND
   value: {{ .Values.rateLimitPerSecond | quote }}
 - name: VAULT_ACCESS_LOG_RETENTION_DAYS
@@ -109,8 +105,6 @@ helm.sh/chart: {{ include "idunio-vault.chart" . }}
     items:
       - key: {{ .Values.existingSecret.masterKeysKey }}
         path: master-keys
-      - key: {{ .Values.existingSecret.accessTokensKey }}
-        path: access-tokens
 {{- if include "idunio-vault.tlsEnabled" . }}
 - name: tls
   secret:

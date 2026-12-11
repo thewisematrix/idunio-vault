@@ -71,13 +71,6 @@ resource "google_secret_manager_secret_iam_member" "master_keys" {
   member    = "serviceAccount:${google_service_account.vault.email}"
 }
 
-resource "google_secret_manager_secret_iam_member" "access_tokens" {
-  project   = var.project_id
-  secret_id = var.access_tokens_secret_name
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${google_service_account.vault.email}"
-}
-
 resource "google_secret_manager_secret_iam_member" "tls" {
   for_each = local.provided_tls ? toset([var.tls_certificate_secret_name, var.tls_private_key_secret_name]) : toset([])
 

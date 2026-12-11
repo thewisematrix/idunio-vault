@@ -10,10 +10,9 @@ RequiresMountsFor=-/var/lib/idunio-vault
 
 [Service]
 Environment="VAULT_MASTER_KEYS_SECRET_ID=${master_keys_secret_id}"
-Environment="VAULT_ACCESS_TOKENS_SECRET_ID=${access_tokens_secret_id}"
 Environment="VAULT_TLS_CERTIFICATE_SECRET_ID=${tls_certificate_secret_id}"
 Environment="VAULT_TLS_PRIVATE_KEY_SECRET_ID=${tls_private_key_secret_id}"
-Environment="VAULT_ACCESS_TOKEN_SCOPES=${access_token_scopes}"
+Environment="VAULT_CLIENT_PUBLIC_KEYS=${client_public_keys}"
 Environment="VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=${tls_subject_alternative_names}"
 Environment="VAULT_BACKUP_URL=${backup_url}"
 Environment="VAULT_RATE_LIMIT_PER_SECOND=${rate_limit_per_second}"

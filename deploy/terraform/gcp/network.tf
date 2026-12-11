@@ -9,7 +9,6 @@ locals {
   backup_url    = "gs://${google_storage_bucket.backup.name}/${trimsuffix(var.backup_prefix, "/")}"
 
   secret_ids = {
-    access_tokens   = "projects/${var.project_id}/secrets/${var.access_tokens_secret_name}"
     master_keys     = "projects/${var.project_id}/secrets/${var.master_keys_secret_name}"
     tls_certificate = var.tls_certificate_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_certificate_secret_name}"
     tls_private_key = var.tls_private_key_secret_name == null ? "" : "projects/${var.project_id}/secrets/${var.tls_private_key_secret_name}"

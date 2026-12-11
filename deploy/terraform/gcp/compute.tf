@@ -7,9 +7,8 @@ locals {
       image                         = var.image
       data_disk_attached            = local.data_disk_attached
       generated_tls                 = local.generated_tls
-      master_keys_secret_id         = local.secret_ids.master_keys
-      access_tokens_secret_id       = local.secret_ids.access_tokens
-      access_token_scopes           = var.access_token_scopes
+      master_keys_secret_id     = local.secret_ids.master_keys
+      client_public_keys             = var.client_public_keys
       tls_certificate_secret_id     = local.secret_ids.tls_certificate
       tls_private_key_secret_id     = local.secret_ids.tls_private_key
       tls_subject_alternative_names = join(" ", var.tls_subject_alternative_names)
@@ -100,7 +99,6 @@ resource "google_compute_instance" "vault" {
   depends_on = [
     google_storage_bucket_iam_member.vault,
     google_secret_manager_secret_iam_member.master_keys,
-    google_secret_manager_secret_iam_member.access_tokens,
     google_secret_manager_secret_iam_member.tls,
     google_kms_crypto_key_iam_member.vault,
     google_kms_crypto_key_iam_member.gcs,

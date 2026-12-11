@@ -40,7 +40,6 @@ data "aws_iam_policy_document" "instance" {
 
     resources = compact([
       var.master_keys_secret_arn,
-      var.access_tokens_secret_arn,
       var.tls_certificate_secret_arn,
       var.tls_private_key_secret_arn,
     ])
