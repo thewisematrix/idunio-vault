@@ -65,6 +65,7 @@ type Instance struct {
 	databasePath string
 	keyHealth    vault.KeyHealth
 	now          func() time.Time
+	startedAt    time.Time
 
 	replicationMutex sync.Mutex
 	replication      *backup.DatabaseReplication
@@ -102,6 +103,7 @@ func Start(ctx context.Context, options Options) (*Instance, error) {
 	if now == nil {
 		now = time.Now
 	}
+	startedAt := now()
 	if dependencies.LeaseOptions.Now == nil {
 		dependencies.LeaseOptions.Now = now
 	}
@@ -131,6 +133,7 @@ func Start(ctx context.Context, options Options) (*Instance, error) {
 		lease:        lease,
 		databasePath: DatabasePath(cfg),
 		now:          now,
+		startedAt:    startedAt,
 		warnings:     map[string]string{},
 	}
 	if err := instance.start(ctx, keyring, reportPhase); err != nil {
@@ -195,7 +198,7 @@ func (i *Instance) start(ctx context.Context, keyring *keywrap.Keyring, reportPh
 	}
 	i.replication = replication
 
-	i.Verifier = clientauth.NewVerifier(i.cfg.ClientKeys, i.now)
+	i.Verifier = clientauth.NewVerifier(i.cfg.ClientKeys, i.now, i.startedAt)
 	i.Handler = httpapi.NewHandler(httpapi.Options{
 		Service:            i.Service,
 		Verifier:           i.Verifier,

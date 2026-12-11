@@ -76,6 +76,27 @@ func TestRequestsMustBeSignedByAConfiguredClientKey(t *testing.T) {
 	}
 }
 
+func TestRestartRefusesRequestsSignedBeforeTheNewProcessStarted(t *testing.T) {
+	tv := newTestVault(t)
+	tv.start()
+	path := "/v1/tenants/acme/data-keys/dk_aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	first, headers, err := tv.send("app", http.MethodGet, path, nil, requestTweaks{})
+	if err != nil || first.status != http.StatusNotFound {
+		t.Fatalf("first signed request: %d %v", first.status, err)
+	}
+	tv.stop()
+	tv.start()
+	replay, _, err := tv.send("app", http.MethodGet, path, nil, requestTweaks{reuse: &headers})
+	if err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	tv.expectError(replay, http.StatusUnauthorized, "request_signed_before_vault_start")
+	fresh := tv.call("app", http.MethodGet, path, nil)
+	if fresh.status != http.StatusNotFound {
+		t.Fatalf("a request signed after the restart was refused: %d %s", fresh.status, fresh.body)
+	}
+}
+
 func TestRepeatedAuthenticationFailuresAreThrottled(t *testing.T) {
 	tv := newTestVault(t)
 	tv.start()

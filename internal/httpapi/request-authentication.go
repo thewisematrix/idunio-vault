@@ -47,6 +47,8 @@ func classifyAuthenticationError(err error) authenticationFailure {
 		return authenticationFailure{http.StatusUnauthorized, "signature_invalid", "the signature does not match the canonical request; check the method, path with query, body hash, timestamp, nonce and client key id"}
 	case errors.Is(err, clientauth.ErrTimestampOutOfRange):
 		return authenticationFailure{http.StatusUnauthorized, "request_timestamp_out_of_range", "Vault-Timestamp differs from the vault clock by more than 5 minutes; sync the client clock"}
+	case errors.Is(err, clientauth.ErrTimestampBeforeStart):
+		return authenticationFailure{http.StatusUnauthorized, "request_signed_before_vault_start", "the vault restarted after this request was signed; sign it again with the current time and a new nonce"}
 	case errors.Is(err, clientauth.ErrNonceReused):
 		return authenticationFailure{http.StatusUnauthorized, "request_nonce_reused", "Vault-Nonce was already used; send a new random nonce on every request"}
 	case errors.Is(err, clientauth.ErrNonceCacheFull):

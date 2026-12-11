@@ -110,6 +110,7 @@ type testVault struct {
 	readFile           func(string) ([]byte, error)
 	leaseOptions       backup.LeaseOptions
 	instance           *app.Instance
+	startedAt          time.Time
 	server             *httptest.Server
 	fatalErrors        chan error
 
@@ -212,8 +213,17 @@ func (tv *testVault) tryStart() error {
 		return err
 	}
 	tv.instance = instance
+	tv.startedAt = time.Now()
 	tv.server = httptest.NewServer(instance.Handler)
 	return nil
+}
+
+func (tv *testVault) signingTime() time.Time {
+	now := time.Now()
+	if now.Truncate(time.Second).Before(tv.startedAt) {
+		return tv.startedAt.Truncate(time.Second).Add(time.Second)
+	}
+	return now
 }
 
 func (tv *testVault) start() {
@@ -342,7 +352,7 @@ func (tv *testVault) send(clientID, method, path string, body any, tweaks reques
 		}
 		at := tweaks.timestamp
 		if at.IsZero() {
-			at = time.Now()
+			at = tv.signingTime()
 		}
 		var err error
 		headers, err = clientauth.SignRequest(tv.clients[signingClient].private.SigningKey, clientID, method, path, signedBody, at)

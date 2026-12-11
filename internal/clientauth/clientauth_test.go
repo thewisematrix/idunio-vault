@@ -67,7 +67,7 @@ func TestKeyLinesRoundTrip(t *testing.T) {
 func TestVerifierAcceptsValidSignatureOnce(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	client := newTestClient(t, "app", AccessScope{AllTenants: true})
-	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now })
+	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now }, now.Add(-time.Hour))
 	request := signed(t, client, "POST", "/v1/data-keys/batch-get?x=1", []byte(`{"a":1}`), now)
 	verified, err := verifier.Verify(request)
 	if err != nil || verified.ID != "app" {
@@ -82,7 +82,7 @@ func TestVerifierRejectsAlteredOrForeignRequests(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	client := newTestClient(t, "app", AccessScope{AllTenants: true})
 	other := newTestClient(t, "other", AccessScope{AllTenants: true})
-	verifier := NewVerifier([]ClientKey{client.public, other.public}, func() time.Time { return now })
+	verifier := NewVerifier([]ClientKey{client.public, other.public}, func() time.Time { return now }, now.Add(-time.Hour))
 
 	cases := map[string]struct {
 		alter func(*SignedRequest)
@@ -114,7 +114,7 @@ func TestVerifierRejectsAlteredOrForeignRequests(t *testing.T) {
 func TestVerifierRejectsClockSkew(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	client := newTestClient(t, "app", AccessScope{AllTenants: true})
-	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now })
+	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now }, now.Add(-time.Hour))
 	for _, at := range []time.Time{now.Add(-MaxClockSkew - time.Second), now.Add(MaxClockSkew + time.Second)} {
 		if _, err := verifier.Verify(signed(t, client, "GET", "/v1/x", nil, at)); !errors.Is(err, ErrTimestampOutOfRange) {
 			t.Fatalf("timestamp %v got %v, want ErrTimestampOutOfRange", at, err)
@@ -125,10 +125,25 @@ func TestVerifierRejectsClockSkew(t *testing.T) {
 	}
 }
 
+func TestVerifierRejectsRequestsSignedBeforeTheProcessStarted(t *testing.T) {
+	startedAt := time.Date(2026, 12, 11, 10, 0, 0, 500_000_000, time.UTC)
+	now := startedAt.Add(30 * time.Second)
+	client := newTestClient(t, "app", AccessScope{AllTenants: true})
+	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now }, startedAt)
+	for _, at := range []time.Time{startedAt.Add(-2 * time.Minute), startedAt.Truncate(time.Second)} {
+		if _, err := verifier.Verify(signed(t, client, "GET", "/v1/x", nil, at)); !errors.Is(err, ErrTimestampBeforeStart) {
+			t.Fatalf("timestamp %v signed before the start got %v, want ErrTimestampBeforeStart", at, err)
+		}
+	}
+	if _, err := verifier.Verify(signed(t, client, "GET", "/v1/x", nil, startedAt.Add(time.Second))); err != nil {
+		t.Fatalf("request signed after the start rejected: %v", err)
+	}
+}
+
 func TestVerifierReplaceClientKeysRevokesRemovedKey(t *testing.T) {
 	now := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	client := newTestClient(t, "app", AccessScope{AllTenants: true})
-	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now })
+	verifier := NewVerifier([]ClientKey{client.public}, func() time.Time { return now }, now.Add(-time.Hour))
 	verifier.ReplaceClientKeys(nil)
 	if _, err := verifier.Verify(signed(t, client, "GET", "/v1/x", nil, now)); !errors.Is(err, ErrUnknownClientKey) {
 		t.Fatalf("revoked key got %v, want ErrUnknownClientKey", err)
