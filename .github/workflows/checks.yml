@@ -2,20 +2,22 @@ name: checks
 
 on:
   pull_request:
-  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
   group: checks-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+  cancel-in-progress: true
 
 env:
   GO_VERSION: "1.26.12"
   GOVULNCHECK_VERSION: v1.11.0
   TERRAFORM_VERSION: 1.17.3
+  TRIVY_VERSION: v0.77.0
   IMAGE: ghcr.io/thewisematrix/idunio-vault
+  TRIVY_SEVERITY: HIGH,CRITICAL
+  TRIVY_EXIT_CODE: "1"
 
 jobs:
   go:
@@ -101,22 +103,95 @@ jobs:
         run: deploy/terraform/gcp/scripts/smoke-test-vm-scripts.sh
 
   image:
-    name: Docker build (linux/amd64, linux/arm64)
+    name: Docker build and scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
     steps:
       - name: Checkout (actions/checkout v7.0.1)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Set up QEMU (docker/setup-qemu-action v4.4.0)
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
       - name: Set up Docker Buildx (docker/setup-buildx-action v4.4.1)
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
-      - name: Build the image without publishing (docker/build-push-action v7.4.0)
+      - name: Build linux/amd64 and load it (docker/build-push-action v7.4.0)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: false
+          load: true
           tags: ${{ env.IMAGE }}:check
           cache-from: type=gha,scope=idunio-vault
           cache-to: type=gha,mode=max,scope=idunio-vault
+      - name: Block on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}:check
+          scanners: vuln
+          ignore-unfixed: true
+          severity: ${{ env.TRIVY_SEVERITY }}
+          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Write the SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: image
+          image-ref: ${{ env.IMAGE }}:check
+          scanners: vuln
+          ignore-unfixed: true
+          exit-code: "0"
+          format: sarif
+          output: trivy-image.sarif
+      - name: Upload the scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
+        with:
+          sarif_file: trivy-image.sarif
+          category: image-linux-amd64
+
+  config:
+    name: Config scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout (actions/checkout v7.0.1)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Block on HIGH or CRITICAL misconfigurations (aquasecurity/trivy-action v0.36.0)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: config
+          scan-ref: .
+          scanners: misconfig
+          severity: ${{ env.TRIVY_SEVERITY }}
+          exit-code: ${{ env.TRIVY_EXIT_CODE }}
+          format: table
+      - name: Write the SARIF report with every severity (aquasecurity/trivy-action v0.36.0)
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          cache: true
+          scan-type: config
+          scan-ref: .
+          scanners: misconfig
+          exit-code: "0"
+          format: sarif
+          output: trivy-config.sarif
+      - name: Upload the scan to code scanning (github/codeql-action/upload-sarif v3.39.6)
+        if: always()
+        uses: github/codeql-action/upload-sarif@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6
+        with:
+          sarif_file: trivy-config.sarif
+          category: config
