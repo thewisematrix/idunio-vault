@@ -20,10 +20,6 @@ data "google_compute_image" "machine" {
   project = var.machine_image_project
 }
 
-data "google_project" "current" {
-  project_id = var.project_id
-}
-
 resource "google_compute_network" "vault" {
   name                    = var.name
   auto_create_subnetworks = false
