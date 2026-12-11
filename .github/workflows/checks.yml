@@ -124,7 +124,7 @@ jobs:
           tags: ${{ env.IMAGE }}:check
           cache-from: type=gha,scope=idunio-vault
           cache-to: type=gha,mode=max,scope=idunio-vault
-       - name: Block on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
+      - name: Block on HIGH or CRITICAL vulnerabilities (aquasecurity/trivy-action v0.36.0)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
         with:
           version: ${{ env.TRIVY_VERSION }}
