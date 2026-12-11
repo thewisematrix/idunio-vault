@@ -1,4 +1,6 @@
 .env
+secrets/
+tls/
 *.pem
 *.key
 *.crt
