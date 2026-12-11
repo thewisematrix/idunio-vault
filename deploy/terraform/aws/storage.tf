@@ -1,6 +1,21 @@
 resource "aws_s3_bucket" "backup" {
   bucket = var.backup_bucket_name
 
+  dynamic "object_lock_configuration" {
+    for_each = var.object_lock_retention_days > 0 ? [1] : []
+
+    content {
+      object_lock_enabled = "Enabled"
+
+      rule {
+        default_retention {
+          mode = "GOVERNANCE"
+          days = var.object_lock_retention_days
+        }
+      }
+    }
+  }
+
   tags = {
     Name = var.name
   }
@@ -36,10 +51,36 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "backup" {
 
   rule {
     apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
+      kms_master_key_id = var.backup_kms_key_arn
+      sse_algorithm     = var.backup_kms_key_arn == null ? "AES256" : "aws:kms"
     }
     bucket_key_enabled = false
   }
+}
+
+resource "aws_s3_bucket_policy" "backup" {
+  bucket = aws_s3_bucket.backup.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "DenyInsecureTransport"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:*"
+        Resource = [
+          aws_s3_bucket.backup.arn,
+          "${aws_s3_bucket.backup.arn}/*",
+        ]
+        Condition = {
+          Bool = {
+            "aws:SecureTransport" = "false"
+          }
+        }
+      },
+    ]
+  })
 }
 
 resource "aws_s3_bucket_lifecycle_configuration" "backup" {
@@ -55,4 +96,17 @@ resource "aws_s3_bucket_lifecycle_configuration" "backup" {
       days_after_initiation = 7
     }
   }
+
+  rule {
+    id     = "expire-noncurrent-versions"
+    status = "Enabled"
+
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = var.noncurrent_version_expiration_days
+    }
+  }
+
+  depends_on = [aws_s3_bucket_versioning.backup]
 }

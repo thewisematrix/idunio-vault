@@ -1,6 +1,8 @@
 aws_region  = "us-east-1"
 name        = "idunio-vault"
-image_tag   = "latest"
+
+image  = "ghcr.io/thewisematrix/idunio-vault@sha256:REPLACE_WITH_THE_64_HEX_CHARACTERS_OF_THE_RELEASE_DIGEST"
+ami_id = "ami-REPLACE_WITH_ONE_AMAZON_LINUX_2023_ARM64_AMI_ID"
 
 create_vpc      = false
 allowed_cidrs   = ["10.0.0.0/8"]

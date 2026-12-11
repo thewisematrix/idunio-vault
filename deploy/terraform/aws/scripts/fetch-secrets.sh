@@ -4,47 +4,61 @@ set -euo pipefail
 umask 077
 
 config_dir=/etc/idunio-vault
+secrets_dir="$config_dir/secrets"
+tls_dir="$config_dir/tls"
 env_file="$config_dir/vault.env"
-tmp="$(mktemp "$env_file.XXXXXX")"
-trap 'rm -f "$tmp"' EXIT
+env_tmp="$(mktemp "$env_file.XXXXXX")"
+trap 'rm -f "$env_tmp" "$secrets_dir/.*.tmp" "$tls_dir/*.tmp" 2>/dev/null || true' EXIT
 
-mkdir -p "$config_dir"
+mkdir -p "$secrets_dir"
+chmod 0755 "$config_dir" "$secrets_dir"
 
 fetch() {
   aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$1" --query SecretString --output text
 }
 
-master_keys="$(fetch "$VAULT_MASTER_KEYS_SECRET_ARN")"
-access_tokens="$(fetch "$VAULT_ACCESS_TOKENS_SECRET_ARN")"
+write_file() {
+  local target="$1"
+  local mode="$2"
+  local owner="$3"
+  local content="$4"
 
-if [ -z "$master_keys" ] || [ "$master_keys" = "None" ]; then
-  echo "idunio-vault: the master keys secret is empty" >&2
-  exit 1
-fi
+  if [ -z "$content" ] || [ "$content" = "None" ]; then
+    echo "idunio-vault: the secret for $(basename "$target") is empty" >&2
+    exit 1
+  fi
 
-if [ -z "$access_tokens" ] || [ "$access_tokens" = "None" ]; then
-  echo "idunio-vault: the access tokens secret is empty" >&2
-  exit 1
-fi
+  printf '%s' "$content" > "$target.tmp"
+  chmod "$mode" "$target.tmp"
+  chown "$owner" "$target.tmp"
+  mv "$target.tmp" "$target"
+}
+
+write_file "$secrets_dir/master-keys" 0400 65532:65532 "$(fetch "${VAULT_MASTER_KEYS_SECRET_ARN:?}")"
+write_file "$secrets_dir/access-tokens" 0400 65532:65532 "$(fetch "${VAULT_ACCESS_TOKENS_SECRET_ARN:?}")"
 
 {
-  printf 'VAULT_MASTER_KEYS=%s\n' "$master_keys"
-  printf 'VAULT_ACCESS_TOKENS=%s\n' "$access_tokens"
+  printf 'VAULT_MASTER_KEYS_FILE=%s\n' "$secrets_dir/master-keys"
+  printf 'VAULT_ACCESS_TOKENS_FILE=%s\n' "$secrets_dir/access-tokens"
   printf 'VAULT_BACKUP_URL=%s\n' "$VAULT_BACKUP_URL"
-} > "$tmp"
+  printf 'VAULT_BACKUP_REGION=%s\n' "$AWS_REGION"
+  printf 'VAULT_RATE_LIMIT_PER_SECOND=%s\n' "$VAULT_RATE_LIMIT_PER_SECOND"
+  printf 'VAULT_ACCESS_LOG_RETENTION_DAYS=%s\n' "$VAULT_ACCESS_LOG_RETENTION_DAYS"
+  printf 'VAULT_BACKUP_REQUEST_TIMEOUT=%s\n' "$VAULT_BACKUP_REQUEST_TIMEOUT"
+  if [ -n "${VAULT_ACCESS_TOKEN_SCOPES:-}" ]; then
+    printf 'VAULT_ACCESS_TOKEN_SCOPES=%s\n' "$VAULT_ACCESS_TOKEN_SCOPES"
+  fi
+} > "$env_tmp"
 
-if [ -n "$VAULT_TLS_CERTIFICATE_SECRET_ARN" ]; then
-  tls_dir="$config_dir/tls"
+if [ -n "${VAULT_TLS_CERTIFICATE_SECRET_ARN:-}" ]; then
   mkdir -p "$tls_dir"
   chmod 0755 "$tls_dir"
-  fetch "$VAULT_TLS_CERTIFICATE_SECRET_ARN" > "$tls_dir/tls.crt"
-  fetch "$VAULT_TLS_PRIVATE_KEY_SECRET_ARN" > "$tls_dir/tls.key"
-  chmod 0644 "$tls_dir/tls.crt"
-  chown 65532:65532 "$tls_dir/tls.key"
-  chmod 0400 "$tls_dir/tls.key"
-  printf 'VAULT_TLS_CERT_FILE=/etc/idunio-vault/tls/tls.crt\n' >> "$tmp"
-  printf 'VAULT_TLS_KEY_FILE=/etc/idunio-vault/tls/tls.key\n' >> "$tmp"
+  write_file "$tls_dir/tls.crt" 0444 root:root "$(fetch "$VAULT_TLS_CERTIFICATE_SECRET_ARN")"
+  write_file "$tls_dir/tls.key" 0400 65532:65532 "$(fetch "${VAULT_TLS_PRIVATE_KEY_SECRET_ARN:?}")"
+  printf 'VAULT_TLS_CERT_FILE=%s\n' "$tls_dir/tls.crt" >> "$env_tmp"
+  printf 'VAULT_TLS_KEY_FILE=%s\n' "$tls_dir/tls.key" >> "$env_tmp"
 fi
 
-mv "$tmp" "$env_file"
+chmod 0644 "$env_tmp"
+mv "$env_tmp" "$env_file"
 trap - EXIT

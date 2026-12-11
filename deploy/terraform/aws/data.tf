@@ -8,7 +8,11 @@ locals {
   region            = var.aws_region
   availability_zone = coalesce(var.availability_zone, data.aws_availability_zones.available.names[0])
 
-  image = "ghcr.io/thewisematrix/idunio-vault:${var.image_tag}"
+  public_path = var.assign_public_ip
+
+  data_disk_attached = var.data_disk_size_gb > 0
+  provided_tls       = var.tls_certificate_secret_arn != null
+  generated_tls      = !local.provided_tls
 
   backup_prefix = var.backup_prefix == "" ? "" : "${trimsuffix(var.backup_prefix, "/")}/"
   backup_url    = "s3://${aws_s3_bucket.backup.bucket}/${trimsuffix(var.backup_prefix, "/")}"

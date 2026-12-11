@@ -1,41 +1,30 @@
 locals {
-  tls_enabled = var.tls_certificate_secret_arn != null
-
   user_data = templatefile("${path.module}/user-data.tftpl", {
-    fetch_secrets_script  = file("${path.module}/scripts/fetch-secrets.sh")
+    fetch_secrets_script = file("${path.module}/scripts/fetch-secrets.sh")
     mount_data_disk_script = file("${path.module}/scripts/mount-data-disk.sh")
-    data_disk_device      = var.data_disk_size_gb > 0 ? var.data_disk_device : null
-    systemd_unit          = templatefile("${path.module}/idunio-vault.service.tftpl", {
+    generate_tls_script = file("${path.module}/scripts/generate-tls.sh")
+    systemd_unit = templatefile("${path.module}/idunio-vault.service.tftpl", {
+      image                      = var.image
+      data_disk_attached         = local.data_disk_attached
+      generated_tls              = local.generated_tls
       aws_region                 = local.region
-      image                      = local.image
-      tls_enabled                = local.tls_enabled
       master_keys_secret_arn     = var.master_keys_secret_arn
       access_tokens_secret_arn   = var.access_tokens_secret_arn
+      access_token_scopes        = var.access_token_scopes
       tls_certificate_secret_arn = var.tls_certificate_secret_arn
       tls_private_key_secret_arn = var.tls_private_key_secret_arn
+      tls_subject_alternative_names = join(" ", var.tls_subject_alternative_names)
       backup_url                 = local.backup_url
-      backup_prefix              = local.backup_prefix
+      rate_limit_per_second      = var.rate_limit_per_second
+      access_log_retention_days  = var.access_log_retention_days
+      backup_request_timeout     = var.backup_request_timeout
+      container_memory_limit     = var.container_memory_limit
     })
   })
 }
 
-data "aws_ami" "al2023" {
-  most_recent = true
-  owners      = ["amazon"]
-
-  filter {
-    name   = "name"
-    values = ["al2023-ami-2023.*-kernel-*-arm64"]
-  }
-
-  filter {
-    name   = "architecture"
-    values = ["arm64"]
-  }
-}
-
 resource "aws_instance" "vault" {
-  ami                         = data.aws_ami.al2023.id
+  ami                         = var.ami_id
   instance_type               = var.instance_type
   iam_instance_profile        = aws_iam_instance_profile.instance.name
   subnet_id                   = var.create_vpc ? aws_subnet.vault[0].id : null
@@ -43,7 +32,6 @@ resource "aws_instance" "vault" {
   vpc_security_group_ids      = [aws_security_group.vault.id]
   associate_public_ip_address = var.assign_public_ip
   user_data                   = local.user_data
-  user_data_replace_on_change = true
   monitoring                  = true
 
   metadata_options {
@@ -59,18 +47,29 @@ resource "aws_instance" "vault" {
     encrypted   = true
   }
 
+  lifecycle {
+    ignore_changes = [
+      ami,
+      user_data,
+    ]
+  }
+
   tags = {
     Name = var.name
   }
 }
 
 resource "aws_ebs_volume" "data" {
-  count = var.data_disk_size_gb > 0 ? 1 : 0
+  count = local.data_disk_attached ? 1 : 0
 
   availability_zone = local.availability_zone
   type              = "gp3"
   size              = var.data_disk_size_gb
   encrypted         = true
+
+  lifecycle {
+    prevent_destroy = true
+  }
 
   tags = {
     Name = "${var.name}-data"
@@ -78,9 +77,11 @@ resource "aws_ebs_volume" "data" {
 }
 
 resource "aws_volume_attachment" "data" {
-  count = var.data_disk_size_gb > 0 ? 1 : 0
+  count = local.data_disk_attached ? 1 : 0
 
   device_name = "/dev/sdf"
   instance_id = aws_instance.vault.id
   volume_id   = aws_ebs_volume.data[0].id
+
+  stop_instance_before_detaching = true
 }

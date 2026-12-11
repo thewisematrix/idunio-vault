@@ -22,7 +22,9 @@ resource "aws_iam_instance_profile" "instance" {
   role = aws_iam_role.instance.name
 }
 
-resource "aws_iam_role_policy_attachment" "ssm" {
+resource "aws_iam_role_policy_attachment" "session_manager" {
+  count = var.enable_session_manager ? 1 : 0
+
   role = aws_iam_role.instance.name
 
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
@@ -32,8 +34,8 @@ data "aws_iam_policy_document" "instance" {
   statement {
     sid = "ReadVaultSecrets"
     actions = [
-      "secretsmanager:GetSecretValue",
       "secretsmanager:DescribeSecret",
+      "secretsmanager:GetSecretValue",
     ]
 
     resources = compact([
@@ -55,6 +57,29 @@ data "aws_iam_policy_document" "instance" {
 
       resources = [var.secrets_kms_key_arn]
     }
+  }
+
+  dynamic "statement" {
+    for_each = var.backup_kms_key_arn == null ? [] : [1]
+
+    content {
+      sid = "UseVaultBackupKey"
+      actions = [
+        "kms:Decrypt",
+        "kms:GenerateDataKey",
+      ]
+
+      resources = [var.backup_kms_key_arn]
+    }
+  }
+
+  statement {
+    sid = "LocateVaultBackupBucket"
+    actions = [
+      "s3:GetBucketLocation",
+    ]
+
+    resources = [aws_s3_bucket.backup.arn]
   }
 
   statement {
