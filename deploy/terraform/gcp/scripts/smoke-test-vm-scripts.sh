@@ -10,6 +10,7 @@ export PATH="$work/bin:$PATH"
 export SMOKE_STATE_DIR="$work/state"
 
 failures=0
+skips=0
 
 write_stub() {
   printf '#!/bin/bash\n%s\n' "$2" > "$work/bin/$1"
@@ -27,7 +28,7 @@ prepare() {
 }
 
 mode_of() {
-  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+  stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null || echo "missing"
 }
 
 pass() {
@@ -37,6 +38,11 @@ pass() {
 failed() {
   echo "FAIL $1"
   failures=$((failures + 1))
+}
+
+skip() {
+  echo "SKIP $1"
+  skips=$((skips + 1))
 }
 
 assert_equals() {
@@ -52,7 +58,7 @@ assert_equals() {
 }
 
 assert_file_contains() {
-  if grep -qF -- "$2" "$1"; then
+  if grep -qF -- "$2" "$1" 2>/dev/null; then
     pass "$3"
   else
     failed "$3"
@@ -60,7 +66,7 @@ assert_file_contains() {
 }
 
 assert_file_lacks() {
-  if grep -qF -- "$2" "$1"; then
+  if grep -qF -- "$2" "$1" 2>/dev/null; then
     failed "$3"
   else
     pass "$3"
@@ -78,8 +84,12 @@ secrets_dir="$work/etc/idunio-vault/secrets"
 tls_dir="$work/etc/idunio-vault/tls"
 env_file="$work/etc/idunio-vault/vault.env"
 
+master_value='mk-2026-12:TEST'
+client_keys_value='idunio=ed25519:dGVzdA.x25519:dGVzdA@tenant-a|tenant-b;job-1=ed25519:dGVzdDI=:read'
 
-write_stub curl 'last_arg="${!#}"
+write_stub curl 'echo "curl $*" >> "$SMOKE_STATE_DIR/curl.log"
+eval "last_arg=\${$#}"
+if [ "$#" -ne 4 ]; then exit 2; fi
 if [ "${2:-}" != "--config" ]; then
   case "$last_arg" in
     */instance/service-accounts/default/token) printf "%s" "{\"access_token\":\"fake-metadata-token\"}" ;;
@@ -88,21 +98,19 @@ if [ "${2:-}" != "--config" ]; then
   exit 0
 fi
 config="$(cat)"
+printf "%s\n" "$config" >> "$SMOKE_STATE_DIR/curl.log"
 case "$config" in
   *"Authorization: Bearer fake-metadata-token"*) ;;
   *) exit 3 ;;
 esac
 case "$last_arg" in
   */secrets/master-keys/*)
-    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" "{\"payload\":{\"data\":\"bWstMjAyNi0xMjpURVNUIn0=\"}}" ; fi
+    if [ "${SMOKE_EMPTY_SECRET:-}" = "1" ]; then exit 4; else printf "%s" "{\"payload\":{\"data\":\"bWstMjAyNi0xMjpURVNUIn0=\"}}"; fi
     ;;
   *tls-certificate*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t\"}}" ;;
   *tls-private-key*) printf "%s" "{\"payload\":{\"data\":\"LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t\"}}" ;;
   *) exit 5 ;;
 esac'
-
-master_value='mk-2026-12:TEST'
-client_keys_value='idunio=ed25519:dGVzdA.x25519:dGVzdA@tenant-a|tenant-b;job-1=ed25519:dGVzdDI=:read'
 
 fetch_env=(
   "VAULT_MASTER_KEYS_SECRET_ID=projects/test-project/secrets/idunio-vault/master-keys"
@@ -115,48 +123,59 @@ fetch_env=(
   "VAULT_BACKUP_REQUEST_TIMEOUT=10s"
 )
 
-if env "${fetch_env[@]}" bash "$work/fetch-secrets.sh" 2>"$work/fetch.err"; then
-  pass "fetch-secrets succeeds with empty TLS secrets under set -u"
+fetch_details() {
+  cat "$1" "$SMOKE_STATE_DIR/curl.log" 2>/dev/null
+}
+
+if ! command -v python3 >/dev/null 2>&1; then
+  skip "fetch-secrets checks: python3 is not installed on this host"
 else
-  failed "fetch-secrets succeeds with empty TLS secrets under set -u: $(cat "$work/fetch.err")"
-fi
 
-assert_equals "$master_value" "$(cat "$secrets_dir/master-keys")" "master keys file holds the secret without a trailing newline"
-if [ -e "$secrets_dir/access-tokens" ]; then failed "fetch-secrets writes no access token file"; else pass "fetch-secrets writes no access token file"; fi
-assert_equals "400" "$(mode_of "$secrets_dir/master-keys")" "master keys file is 0400"
-assert_file_contains "$env_file" "VAULT_MASTER_KEYS_FILE=$secrets_dir/master-keys" "environment file points at the master keys file"
-assert_file_contains "$env_file" "VAULT_CLIENT_PUBLIC_KEYS=$client_keys_value" "environment file carries the client public keys"
-assert_file_contains "$env_file" "VAULT_BACKUP_URL=gs://bucket/vault" "environment file carries the backup URL"
-assert_file_lacks "$env_file" "$master_value" "environment file does not contain the master key"
-assert_file_lacks "$env_file" "VAULT_ACCESS_TOKEN" "environment file has no access token variable"
+  if env "${fetch_env[@]}" bash "$work/fetch-secrets.sh" 2>"$work/fetch.err"; then
+    pass "fetch-secrets succeeds with empty TLS secrets under set -u"
+  else
+    failed "fetch-secrets succeeds with empty TLS secrets under set -u: $(fetch_details "$work/fetch.err")"
+  fi
 
-if env "${fetch_env[@]}" \
-  "VAULT_TLS_CERTIFICATE_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-certificate" \
-  "VAULT_TLS_PRIVATE_KEY_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-private-key" \
-  bash "$work/fetch-secrets.sh" 2>"$work/fetch-tls.err"; then
-  pass "fetch-secrets succeeds with provided TLS and scopes"
-else
-  failed "fetch-secrets succeeds with provided TLS and scopes: $(cat "$work/fetch-tls.err")"
-fi
+  assert_equals "$master_value" "$(cat "$secrets_dir/master-keys" 2>/dev/null)" "master keys file holds the secret without a trailing newline"
+  if [ -e "$secrets_dir/access-tokens" ]; then failed "fetch-secrets writes no access token file"; else pass "fetch-secrets writes no access token file"; fi
+  assert_equals "400" "$(mode_of "$secrets_dir/master-keys")" "master keys file is 0400"
+  assert_file_contains "$env_file" "VAULT_MASTER_KEYS_FILE=$secrets_dir/master-keys" "environment file points at the master keys file"
+  assert_file_contains "$env_file" "VAULT_CLIENT_PUBLIC_KEYS=$client_keys_value" "environment file carries the client public keys"
+  assert_file_contains "$env_file" "VAULT_BACKUP_URL=gs://bucket/vault" "environment file carries the backup URL"
+  assert_file_lacks "$env_file" "$master_value" "environment file does not contain the master key"
+  assert_file_lacks "$env_file" "VAULT_ACCESS_TOKEN" "environment file has no access token variable"
+  if grep -qF "$master_value" "$SMOKE_STATE_DIR/curl.log" 2>/dev/null; then failed "curl calls never carry the master key on the command line"; else pass "curl calls never carry the master key on the command line"; fi
 
-assert_equals "-----BEGIN CERTIFICATE-----" "$(cat "$tls_dir/tls.crt")" "provided certificate is written to the tmpfs"
-assert_equals "-----BEGIN PRIVATE KEY-----" "$(cat "$tls_dir/tls.key")" "provided private key is written to the tmpfs"
-assert_equals "400" "$(mode_of "$tls_dir/tls.key")" "provided private key is 0400"
-assert_file_contains "$env_file" "VAULT_TLS_CERT_FILE=$tls_dir/tls.crt" "environment file points at the certificate"
-assert_file_contains "$env_file" "VAULT_TLS_KEY_FILE=$tls_dir/tls.key" "environment file points at the private key"
+  if env "${fetch_env[@]}" \
+    "VAULT_TLS_CERTIFICATE_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-certificate" \
+    "VAULT_TLS_PRIVATE_KEY_SECRET_ID=projects/test-project/secrets/idunio-vault/tls-private-key" \
+    bash "$work/fetch-secrets.sh" 2>"$work/fetch-tls.err"; then
+    pass "fetch-secrets succeeds with provided TLS"
+  else
+    failed "fetch-secrets succeeds with provided TLS: $(fetch_details "$work/fetch-tls.err")"
+  fi
 
-rm -f "$secrets_dir/master-keys" "$env_file"
+  assert_equals "-----BEGIN CERTIFICATE-----" "$(cat "$tls_dir/tls.crt" 2>/dev/null)" "provided certificate is written to the tmpfs"
+  assert_equals "-----BEGIN PRIVATE KEY-----" "$(cat "$tls_dir/tls.key" 2>/dev/null)" "provided private key is written to the tmpfs"
+  assert_equals "400" "$(mode_of "$tls_dir/tls.key")" "provided private key is 0400"
+  assert_file_contains "$env_file" "VAULT_TLS_CERT_FILE=$tls_dir/tls.crt" "environment file points at the certificate"
+  assert_file_contains "$env_file" "VAULT_TLS_KEY_FILE=$tls_dir/tls.key" "environment file points at the private key"
 
-if env "${fetch_env[@]}" "SMOKE_EMPTY_SECRET=1" bash "$work/fetch-secrets.sh" 2>"$work/fetch-empty.err"; then
-  failed "fetch-secrets fails when the master keys secret is empty"
-else
-  pass "fetch-secrets fails when the master keys secret is empty"
-fi
+  rm -f "$secrets_dir/master-keys" "$env_file"
 
-if [ -e "$secrets_dir/master-keys" ] || [ -e "$env_file" ]; then
-  failed "fetch-secrets leaves no secret file behind on failure"
-else
-  pass "fetch-secrets leaves no secret file behind on failure"
+  if env "${fetch_env[@]}" "SMOKE_EMPTY_SECRET=1" bash "$work/fetch-secrets.sh" 2>"$work/fetch-empty.err"; then
+    failed "fetch-secrets fails when the master keys secret is empty"
+  else
+    pass "fetch-secrets fails when the master keys secret is empty"
+  fi
+
+  if [ -e "$secrets_dir/master-keys" ] || [ -e "$env_file" ]; then
+    failed "fetch-secrets leaves no secret file behind on failure"
+  else
+    pass "fetch-secrets leaves no secret file behind on failure"
+  fi
+
 fi
 
 write_stub lsblk 'case "$*" in
@@ -181,7 +200,7 @@ write_stub blkid 'case "$*" in
   *) exit 1 ;;
 esac'
 
-write_stub mkfs.ext4 'echo "mkfs $*" >> "$SMOKE_STATE_DIR/actions"
+write_stub mkfs.ext4 'echo "mkfs.ext4 $*" >> "$SMOKE_STATE_DIR/actions"
 exit 0'
 
 write_stub mount 'echo "mount $*" >> "$SMOKE_STATE_DIR/actions"
@@ -229,46 +248,57 @@ fi
 
 write_stub hostname 'if [ "${1:-}" = "-I" ]; then printf "%s\n" "10.0.0.5"; else exec /bin/hostname "$@"; fi'
 
+rm -rf "$tls_dir" "$work/ca"
 : > "$env_file"
 
-if env "VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=DNS:vault.internal" bash "$work/generate-tls.sh" 2>"$work/tls.err"; then
-  pass "generate-tls creates the CA and the server certificate"
+if ! command -v openssl >/dev/null 2>&1; then
+  skip "generate-tls checks: openssl is not installed on this host"
 else
-  failed "generate-tls creates the CA and the server certificate: $(cat "$work/tls.err")"
+
+  if env "VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=DNS:vault.internal" bash "$work/generate-tls.sh" 2>"$work/tls.err"; then
+    pass "generate-tls creates the CA and the server certificate"
+  else
+    failed "generate-tls creates the CA and the server certificate: $(cat "$work/tls.err")"
+  fi
+
+  if openssl verify -CAfile "$work/ca/ca.crt" "$tls_dir/tls.crt" >/dev/null 2>&1; then
+    pass "generated server certificate verifies against the generated CA"
+  else
+    failed "generated server certificate verifies against the generated CA"
+  fi
+
+  if openssl x509 -in "$tls_dir/tls.crt" -noout -text 2>/dev/null | grep -q "IP Address:10.0.0.5"; then
+    pass "generated certificate carries the instance address"
+  else
+    failed "generated certificate carries the instance address"
+  fi
+
+  if openssl x509 -in "$tls_dir/tls.crt" -noout -text 2>/dev/null | grep -q "DNS:vault.internal"; then
+    pass "generated certificate carries the extra names"
+  else
+    failed "generated certificate carries the extra names"
+  fi
+
+  assert_equals "400" "$(mode_of "$tls_dir/tls.key")" "generated private key is 0400"
+  assert_file_contains "$env_file" "VAULT_TLS_CERT_FILE=$tls_dir/tls.crt" "generate-tls adds the certificate path to the environment file"
+  assert_file_contains "$env_file" "VAULT_TLS_KEY_FILE=$tls_dir/tls.key" "generate-tls adds the private key path to the environment file"
+
+  ca_before="$(cat "$work/ca/ca.crt")"
+
+  if env "VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=DNS:vault.internal" bash "$work/generate-tls.sh" 2>>"$work/tls.err"; then
+    pass "generate-tls succeeds on a second run"
+  else
+    failed "generate-tls succeeds on a second run: $(cat "$work/tls.err")"
+  fi
+
+  assert_equals "$ca_before" "$(cat "$work/ca/ca.crt")" "generate-tls keeps the CA on a second run"
+  assert_equals "1" "$(grep -c "VAULT_TLS_CERT_FILE=" "$env_file")" "generate-tls adds the certificate path once"
+
 fi
 
-if openssl verify -CAfile "$work/ca/ca.crt" "$tls_dir/tls.crt" >/dev/null 2>&1; then
-  pass "generated server certificate verifies against the generated CA"
-else
-  failed "generated server certificate verifies against the generated CA"
+if [ "$skips" -gt 0 ]; then
+  echo "$skips check group(s) skipped on this host"
 fi
-
-if openssl x509 -in "$tls_dir/tls.crt" -noout -text 2>/dev/null | grep -q "IP Address:10.0.0.5"; then
-  pass "generated certificate carries the instance address"
-else
-  failed "generated certificate carries the instance address"
-fi
-
-if openssl x509 -in "$tls_dir/tls.crt" -noout -text 2>/dev/null | grep -q "DNS:vault.internal"; then
-  pass "generated certificate carries the extra names"
-else
-  failed "generated certificate carries the extra names"
-fi
-
-assert_equals "400" "$(mode_of "$tls_dir/tls.key")" "generated private key is 0400"
-assert_file_contains "$env_file" "VAULT_TLS_CERT_FILE=$tls_dir/tls.crt" "generate-tls adds the certificate path to the environment file"
-assert_file_contains "$env_file" "VAULT_TLS_KEY_FILE=$tls_dir/tls.key" "generate-tls adds the private key path to the environment file"
-
-ca_before="$(cat "$work/ca/ca.crt")"
-
-if env "VAULT_TLS_SUBJECT_ALTERNATIVE_NAMES=DNS:vault.internal" bash "$work/generate-tls.sh" 2>>"$work/tls.err"; then
-  pass "generate-tls succeeds on a second run"
-else
-  failed "generate-tls succeeds on a second run: $(cat "$work/tls.err")"
-fi
-
-assert_equals "$ca_before" "$(cat "$work/ca/ca.crt")" "generate-tls keeps the CA on a second run"
-assert_equals "1" "$(grep -c "VAULT_TLS_CERT_FILE=" "$env_file")" "generate-tls adds the certificate path once"
 
 if [ "$failures" -eq 0 ]; then
   echo "all checks passed"
