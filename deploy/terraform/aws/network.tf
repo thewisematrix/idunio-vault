@@ -169,7 +169,7 @@ resource "aws_vpc_endpoint" "secrets_manager" {
 
 resource "aws_security_group" "vault" {
   name        = var.name
-  description = "Idunio Vault: only the vault port from the allowed CIDRs"
+  description = "Idunio Vault: the vault port from the allowed CIDRs, HTTPS out to the allowed egress CIDRs"
   vpc_id      = var.create_vpc ? aws_vpc.vault[0].id : data.aws_vpc.default[0].id
 
   dynamic "ingress" {
@@ -185,11 +185,11 @@ resource "aws_security_group" "vault" {
   }
 
   egress {
-    description = "Outbound to S3 and Secrets Manager"
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
+    description = "HTTPS to the bucket, Secrets Manager and the image registry"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = var.allowed_egress_cidrs
   }
 
   tags = {
