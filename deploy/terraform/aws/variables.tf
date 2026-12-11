@@ -96,7 +96,7 @@ variable "master_keys_secret_arn" {
 }
 
 variable "client_public_keys" {
-  description = "Value of VAULT_CLIENT_PUBLIC_KEYS: id=<public key>;id2=<public key>@tenant-a|tenant-b:read. Public keys only, so it is plain configuration. Each caller is one Ed25519 signing key and one X25519 key; the key format is in the README of the repository."
+  description = "Value of VAULT_CLIENT_PUBLIC_KEYS: id=<public key>@*;id2=<public key>@tenant-a|tenant-b. Entries are read-only unless they end in :write, which only the operator key that provisions tenants needs. Public keys only, so it is plain configuration. Each caller is one Ed25519 signing key and one X25519 key; the key format is in the README of the repository."
   type        = string
 
   validation {
@@ -152,7 +152,7 @@ variable "backup_kms_key_arn" {
 }
 
 variable "noncurrent_version_expiration_days" {
-  description = "Days a non-current object version is kept before the bucket deletes it. Old versions keep data keys wrapped by a retired master key."
+  description = "Days a non-current object version is kept before the bucket deletes it. Old versions keep tenant keys wrapped by a retired master key."
   type        = number
   default     = 30
 
@@ -213,6 +213,17 @@ variable "backup_request_timeout" {
   validation {
     condition     = can(regex("^[0-9]+(ns|us|ms|s|m|h)$", var.backup_request_timeout))
     error_message = "backup_request_timeout must be a duration such as 10s or 1m."
+  }
+}
+
+variable "access_log_anchor_interval" {
+  description = "Value of VAULT_ACCESS_LOG_ANCHOR_INTERVAL, a Go duration from 10s to 24h: how often the hash of the newest access log entry is written to the bucket."
+  type        = string
+  default     = "5m"
+
+  validation {
+    condition     = can(regex("^[0-9]+(s|m|h)$", var.access_log_anchor_interval))
+    error_message = "access_log_anchor_interval must be a duration such as 5m, from 10s to 24h."
   }
 }
 

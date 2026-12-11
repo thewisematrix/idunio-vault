@@ -36,8 +36,8 @@ process runs as a non-root user (UID `65532`) and reads and writes only
   warning at every start in that mode.
 - **The image is pinned by digest.** `ghcr.io/thewisematrix/idunio-vault@sha256:<digest>`.
   No deployment file accepts `latest`.
-- **The bucket is still private data.** Backups hold data keys wrapped by the
-  master key: losing the master key loses every data key, and the bucket alone
+- **The bucket is still private data.** Backups hold tenant keys wrapped by the
+  master key: losing the master key loses every tenant key, and the bucket alone
   gives nothing without it. The replica also carries the access log in clear
   (tenant names, key ids, caller key ids, times).
 - **One vault per bucket prefix.** The vault takes a lease in the prefix and
@@ -51,7 +51,7 @@ process runs as a non-root user (UID `65532`) and reads and writes only
 |---|---|---|
 | `VAULT_MASTER_KEYS_FILE` | one of the two | file with the comma-separated `id:key-base64` list (32 bytes each); the first is the current key |
 | `VAULT_MASTER_KEYS` | one of the two | the same list as an environment variable; the deployment files use the file form only |
-| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2:read`; public keys, not secrets |
+| `VAULT_CLIENT_PUBLIC_KEYS` | one of the two | semicolon-separated `id=<public key>@tenant1\|tenant2[:write]`; public keys, not secrets |
 | `VAULT_CLIENT_PUBLIC_KEYS_FILE` | one of the two | file with the same list |
 | `VAULT_LISTEN_ADDR` | no, `:8080` | HTTP listen address |
 | `VAULT_TLS_CERT_FILE` / `VAULT_TLS_KEY_FILE` | yes unless plaintext is allowed | certificate chain and private key, PEM; reloaded when the files change |
@@ -63,11 +63,15 @@ process runs as a non-root user (UID `65532`) and reads and writes only
 | `VAULT_BACKUP_REQUEST_TIMEOUT` | no, `10s` | deadline of every call to the bucket |
 | `VAULT_RATE_LIMIT_PER_SECOND` | no, `50` | requests per second and per caller key; above it the vault answers 429 |
 | `VAULT_ACCESS_LOG_RETENTION_DAYS` | no, `400` | how long the access log is kept |
+| `VAULT_ACCESS_LOG_ANCHOR_INTERVAL` | no, `5m` | how often the vault writes the hash of the newest access log entry to the bucket (10s to 24h) |
 
-A caller entry is `id=<public key>@<tenants>:read`. After `@` come the tenants
-the caller may use, separated by `|`; `*` is every tenant; without `@` every
-tenant. `:read` makes a caller that cannot create keys. The public key format
-and the signed request are in the README of the repository.
+A caller entry is `id=<public key>@<tenants>` or `id=<public key>@<tenants>:write`.
+After `@` (required) come the tenants the caller may use, separated by `|`; `*`
+is every tenant. Without a suffix the caller is **read-only**: it reads the
+keys of its tenants but never creates or rotates one. `:write` is for the key
+you onboard tenants and rotate keys with (`idunio-vault admin`); keep it away
+from the applications. The public key format and the signed request are in the
+README of the repository.
 
 Bucket credentials come from the standard variables of each cloud
 (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, the instance role
@@ -81,29 +85,51 @@ container when the process exits.
 
 ## Rotate the master key
 
-Data keys do not change. Only their wrapping changes.
+Tenant keys do not change. Only their wrapping changes, so clients keep their
+tokens and ciphertexts, and the vault can stop for the rewrap without a
+maintenance window: clients keep serving with the keys they already hold (see
+"Soft TTL" in the README of the repository).
 
 1. Generate the new key and give it a new id:
    ```sh
    openssl rand -base64 32
    ```
 2. Put the new key **first** and keep the old one after it:
-   `mk-2027-06:<new>,mk-2026-12:<old>`. Restart the vault so it loads both
-   keys, and wait for `/readyz`. From now on new data keys are wrapped by the
-   new key.
-3. Rewrap every existing data key with the current (first) key:
-   `docker exec idunio-vault /idunio-vault rewrap-master-key`.
-4. Remove the old key, restart, and wait for `/readyz`.
-5. Retire the old wrapping in the bucket. The previous object versions still
-   hold data keys wrapped by the old key: the bucket deletes them after the
+   `mk-2027-06:<new>,mk-2026-12:<old>`.
+3. Stop the vault and run the rewrap once with the same configuration. It
+   needs the instance lease, so it refuses to run while the vault serves:
+   `docker compose stop vault && docker compose run --rm vault rewrap-master-key`
+   with Compose, `systemctl stop idunio-vault` followed by the same container
+   with the command `rewrap-master-key` on a VM.
+4. Start the vault and wait for `/readyz` to report `tenant_keys_needing_rewrap: 0`.
+5. Remove the old key, restart, and wait for `/readyz`.
+6. Retire the old wrapping in the bucket. The previous object versions still
+   hold tenant keys wrapped by the old key: the bucket deletes them after the
    non-current version window (`noncurrent_version_expiration_days` in both
    Terraform modules) and, on Google Cloud, keeps them recoverable through
    soft delete for `soft_delete_retention_days` more. Until both windows are
    over, anyone who can read the bucket and knows the old key can unwrap them.
    To shorten that, lower the window before the rotation, or delete the old
    versions by hand after it.
-6. Keep the old master key offline only as long as backups from before the
+7. Keep the old master key offline only as long as backups from before the
    rotation exist. Destroy it afterwards.
+
+## Onboard a tenant
+
+Applications only read keys. A tenant gets its keys once, from the operator,
+with a client key whose entry ends in `:write`:
+
+```sh
+docker run --rm -e VAULT_ADMIN_URL=https://<vault address> \
+  -e VAULT_ADMIN_CLIENT_KEY_ID=<write client key id> \
+  -e VAULT_ADMIN_CLIENT_PRIVATE_KEY_FILE=/run/secrets/admin-private-key \
+  -v <file with the private line>:/run/secrets/admin-private-key:ro \
+  ghcr.io/thewisematrix/idunio-vault@sha256:<digest> admin provision-tenant <tenant>
+```
+
+The same command rotates a key (`admin create-next-generation <tenant>
+<index|encryption|quarantine>`) and lists the keys of a tenant (`admin
+list-keys <tenant>`). Every admin command is in the README of the repository.
 
 ## Replace the key of a caller
 

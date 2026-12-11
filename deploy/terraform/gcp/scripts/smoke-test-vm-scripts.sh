@@ -85,7 +85,7 @@ tls_dir="$work/etc/idunio-vault/tls"
 env_file="$work/etc/idunio-vault/vault.env"
 
 master_value='mk-2026-12:TEST'
-client_keys_value='idunio=ed25519:dGVzdA.x25519:dGVzdA@tenant-a|tenant-b;job-1=ed25519:dGVzdDI=:read'
+client_keys_value='app=ed25519:dGVzdA.x25519:dGVzdA@tenant-a|tenant-b;operator=ed25519:dGVzdDI=@*:write'
 
 write_stub curl 'echo "curl $*" >> "$SMOKE_STATE_DIR/curl.log"
 eval "last_arg=\${$#}"
@@ -134,6 +134,7 @@ fetch_env=(
   "VAULT_BACKUP_URL=gs://bucket/vault"
   "VAULT_RATE_LIMIT_PER_SECOND=50"
   "VAULT_ACCESS_LOG_RETENTION_DAYS=400"
+  "VAULT_ACCESS_LOG_ANCHOR_INTERVAL=5m"
   "VAULT_BACKUP_REQUEST_TIMEOUT=10s"
 )
 
@@ -157,6 +158,7 @@ else
   assert_file_contains "$env_file" "VAULT_MASTER_KEYS_FILE=$secrets_dir/master-keys" "environment file points at the master keys file"
   assert_file_contains "$env_file" "VAULT_CLIENT_PUBLIC_KEYS=$client_keys_value" "environment file carries the client public keys"
   assert_file_contains "$env_file" "VAULT_BACKUP_URL=gs://bucket/vault" "environment file carries the backup URL"
+  assert_file_contains "$env_file" "VAULT_ACCESS_LOG_ANCHOR_INTERVAL=5m" "environment file carries the access log anchor interval"
   assert_file_lacks "$env_file" "$master_value" "environment file does not contain the master key"
   assert_file_lacks "$env_file" "VAULT_ACCESS_TOKEN" "environment file has no access token variable"
   if grep -qF "$master_value" "$SMOKE_STATE_DIR/curl.log" 2>/dev/null; then failed "curl calls never carry the master key on the command line"; else pass "curl calls never carry the master key on the command line"; fi

@@ -16,6 +16,7 @@ locals {
       backup_url                    = local.backup_url
       rate_limit_per_second         = var.rate_limit_per_second
       access_log_retention_days     = var.access_log_retention_days
+      access_log_anchor_interval    = var.access_log_anchor_interval
       backup_request_timeout        = var.backup_request_timeout
       container_memory_limit        = var.container_memory_limit
     })
